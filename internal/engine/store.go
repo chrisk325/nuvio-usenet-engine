@@ -106,7 +106,11 @@ func NewStore(ctx context.Context, client bodyClient, limit int64) *Store {
 	return s
 }
 
-func (s *Store) readAheadLimit() int64 { return min(int64(32<<20), s.limit*3/8) }
+// readAheadLimit is one reader's estimated window: two of them, at a RAR
+// boundary, fit the speculative allowance. The store is sized to the window it
+// must carry (see Tuning.FitConnections), so no fixed cap applies here; one
+// would hold a many-connection account to a fraction of its bandwidth.
+func (s *Store) readAheadLimit() int64 { return s.limit * 3 / 8 }
 
 func (s *Store) acquire(id string, speculative bool) *article {
 	s.mu.Lock()
