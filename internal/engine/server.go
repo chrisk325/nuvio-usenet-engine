@@ -10,9 +10,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"path"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -389,6 +391,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 					ahead = 0 // A playlist or CLPI is read whole, once: no video read-ahead.
 				}
 				reader := file.Reader(ctx, ahead)
+				reader.end = boundedRangeEnd(r)
 				defer reader.Close()
 				// A secondary clip can fail independently of the selected feature.
 				serveMedia(w, r, path.Base(file.Name), reader, &streamFailure{})
@@ -403,8 +406,31 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	}
 	reader := session.content.Reader(ctx, session.ahead)
 	reader.warmup = session.warmup
+	reader.end = boundedRangeEnd(r)
 	defer reader.Close()
 	serveMedia(w, r, session.content.Name, session.trace.reader(reader), &session.failure)
+}
+
+// boundedRangeEnd is the exclusive end of a single bounded Range request
+// ("bytes=a-b"), or 0. A player fetching in parallel chunks names each chunk's
+// end; read-ahead past it would only duplicate the next chunk's request and
+// hold store memory it needs. Open-ended, suffix and multiple ranges are not
+// bounded here and keep the full read-ahead.
+func boundedRangeEnd(r *http.Request) int64 {
+	spec, ok := strings.CutPrefix(r.Header.Get("Range"), "bytes=")
+	if !ok || strings.Contains(spec, ",") {
+		return 0
+	}
+	first, last, ok := strings.Cut(strings.TrimSpace(spec), "-")
+	if !ok || first == "" || last == "" {
+		return 0
+	}
+	start, err1 := strconv.ParseInt(strings.TrimSpace(first), 10, 64)
+	end, err2 := strconv.ParseInt(strings.TrimSpace(last), 10, 64)
+	if err1 != nil || err2 != nil || start < 0 || end < start || end == math.MaxInt64 {
+		return 0
+	}
+	return end + 1
 }
 
 func serveMedia(w http.ResponseWriter, r *http.Request, name string, reader io.ReadSeeker, failure *streamFailure) {
