@@ -1,13 +1,13 @@
 {
   "version": 1,
-  "sourceSha256": "538e01584d3b06884d9a069e215d5230e3a80cd93ffd5778eddb2cda7c15c3fc",
+  "sourceSha256": "f5c319b1c56a20c784972243f42b574940aee5aeea11fe6d8dc97e057cc34548",
   "binarySha256": {
-    "arm64-v8a": "d28d1ce47491f3164b6fa9d3bab7d6e934a604c27a248c5ecb472e0780702944",
-    "armeabi-v7a": "06031dc1a36ec41cd19f249d1f981790636d6eef82e9b79a76c5833a06441801",
-    "x86_64": "1ddce37b4597e27680f9f71430726e309e5856234441cd29bf4c3534906991b4",
-    "x86": "af4a5385788aaff3202e4c78865decc80062da3bcbdf5eb9081481a4afb0ef4e"
+    "arm64-v8a": "2184a2aeab181dfb70417af8ab91c11cc540357382841ad6ce3da9fd0e3bcf1d",
+    "armeabi-v7a": "924ef36dc095043f8af0daa1d6cdad00e09c30bbbce0aad87a9116e1a759000b",
+    "x86_64": "de23d047172551615b4f3f1d94dd28e820519ac3b9158cd1cdcc1f8d563aabb0",
+    "x86": "cd412812297f58cb6c55f892efb21e78166de19551acebc08bda63a32a2b73b1"
   },
-  "downloadBaseUrl": "https://github.com/chrisk325/nuvio-usenet-engine/releases/download/usenet-native-538e01584d3b0688",
+  "downloadBaseUrl": "https://github.com/chrisk325/nuvio-usenet-engine/releases/download/usenet-native-f5c319b1c56a20c7",
   "toolchain": {
     "go": "go version go1.27.2 linux/amd64",
     "ndk": "29.0.14206865"
