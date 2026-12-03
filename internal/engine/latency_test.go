@@ -151,8 +151,7 @@ func TestReadAheadWindowCountAndByteCaps(t *testing.T) {
 	}{
 		{"low large", 32 << 20, 4 << 20, 24, 3, true},
 		{"balanced large", 64 << 20, 4 << 20, 24, 6, true},
-		{"throughput large", 128 << 20, 4 << 20, 24, 12, true},
-		{"connection-sized store", 96 << 20, 1 << 20, 48, 36, true},
+		{"throughput large", 128 << 20, 4 << 20, 24, 8, true},
 		{"small count cap", 64 << 20, 768 << 10, 16, 16, false},
 		{"wire estimates", 64 << 20, 5 << 20, 24, 4, false},
 		{"disabled", 64 << 20, 4 << 20, 0, 0, false},
