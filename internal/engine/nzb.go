@@ -471,6 +471,9 @@ func fetchNZB(ctx context.Context, client *http.Client, raw string, headers map[
 		if errors.Is(err, errPrivateNetwork) {
 			return nil, errPrivateNetwork
 		}
+		if errors.Is(err, errNZBProxy) {
+			return nil, errNZBProxy
+		}
 		return nil, errors.New("could not download NZB")
 	}
 	defer resp.Body.Close()

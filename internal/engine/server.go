@@ -57,8 +57,10 @@ type Server struct {
 	ctx           context.Context
 	token         string
 	roots         *x509.CertPool
+	base          *http.Client
 	client        *http.Client
 	privateClient *http.Client
+	proxied       proxyClients
 	mu            sync.Mutex
 	sessions      map[string]*Session
 	opening       bool
@@ -70,7 +72,7 @@ type Server struct {
 }
 
 func NewServer(ctx context.Context, token string, roots *x509.CertPool, client *http.Client) *Server {
-	return &Server{ctx: ctx, token: token, roots: roots, client: nzbHTTPClient(client, false), privateClient: nzbHTTPClient(client, true), sessions: make(map[string]*Session),
+	return &Server{ctx: ctx, token: token, roots: roots, base: client, client: nzbHTTPClient(client, false), privateClient: nzbHTTPClient(client, true), sessions: make(map[string]*Session),
 		idleMemoryDelay: idleMemoryReleaseDelay, freeOSMemory: debug.FreeOSMemory}
 }
 
@@ -87,6 +89,7 @@ func RandomToken() string {
 func (s *Server) Close() {
 	defer s.client.CloseIdleConnections()
 	defer s.privateClient.CloseIdleConnections()
+	defer s.proxied.closeIdle()
 	s.mu.Lock()
 	sessions := s.sessions
 	s.sessions = make(map[string]*Session)
@@ -208,6 +211,12 @@ func (s *Server) open(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 400)
 		return
 	}
+	proxy, err := parseNZBProxy(req.Config.NZBProxy)
+	if err != nil {
+		w.Header().Set("X-Usenet-Failure", "configuration")
+		http.Error(w, err.Error(), 400)
+		return
+	}
 	trace.mark("provider_setup_started")
 	providers, priorities, err := ProvidersWithPriorities(req.Servers, req.Config, s.roots)
 	if err != nil {
@@ -246,6 +255,9 @@ func (s *Server) open(w http.ResponseWriter, r *http.Request) {
 	if req.Config.AllowPrivateNetwork {
 		client = s.privateClient
 	}
+	if proxy != nil {
+		client = s.proxied.get(s.base, proxy, req.Config.AllowPrivateNetwork)
+	}
 	files, err := fetchNZB(ctx, client, req.NZBURL, req.Headers, store, req.Config.FastNZBFetch, cache, s.nzbCache, req.CacheScope, req.LegacyCacheScope, trace)
 	trace.mark("nzb_loaded")
 	if err == nil {
@@ -260,7 +272,11 @@ func (s *Server) open(w http.ResponseWriter, r *http.Request) {
 		// Network errors can contain URLs/message IDs. Only our actionable
 		// archive/selector errors are suitable for display or diagnostics.
 		msg := "Usenet stream could not be opened"
-		if errors.Is(err, errProviderAuthentication) || errors.Is(err, errProviderQuota) {
+		if errors.Is(err, errNZBProxy) {
+			// The app names the proxy setting rather than the release.
+			w.Header().Set("X-Usenet-Failure", "proxy")
+			msg = err.Error()
+		} else if errors.Is(err, errProviderAuthentication) || errors.Is(err, errProviderQuota) {
 			w.Header().Set("X-Usenet-Failure", "provider")
 			msg = err.Error()
 		} else if errors.Is(err, ErrCompressedRAR) || errors.Is(err, ErrEncryptedRAR) || errors.Is(err, ErrCompressed7z) ||
