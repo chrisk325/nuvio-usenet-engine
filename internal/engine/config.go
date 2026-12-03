@@ -175,14 +175,18 @@ func ProvidersWithPriorities(servers []string, cfg Config, roots *x509.CertPool)
 	total := 0
 	for i, u := range urls {
 		port, connections := ports[i], shares[i]
-		// Bound abandoned downloads on shared links: draining an entire old
-		// read-ahead window can delay seeks even when it preserves the sockets.
+		// Drain an abandoned body of up to 1 MiB (an ordinary article)
+		// instead of closing its socket. Providers keep counting a closed
+		// socket for a moment, so the redials a seek caused across a whole
+		// read-ahead window were refused as "too many connections" at the
+		// account limit, and the pool then throttled itself for 30 s: tens of
+		// seconds of stalled buffering. The store keeps the drained article.
 		p := nntppool.Provider{
 			Host: net.JoinHostPort(u.Hostname(), port), Name: fmt.Sprintf("server-%d", i+1),
 			Connections: connections, Inflight: t.Pipeline, StreamInflight: t.Pipeline,
 			MinConnections: min(connections, prewarm+1),
 			SkipPing:       true, IdleTimeout: 45 * time.Second, StallTimeout: 12 * time.Second,
-			AbortDrainBytes: 64 << 10,
+			AbortDrainBytes: 1 << 20,
 		}
 		if priorities[i] > preferred {
 			// Lower-priority providers only serve failover; do not hold idle sockets.

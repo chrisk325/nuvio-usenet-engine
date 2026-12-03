@@ -81,11 +81,18 @@ type Config struct {
 	// CutAfter drops the connection after this many body bytes of the given
 	// message-ids, like a provider that breaks off an article it started.
 	CutAfter map[string]int
+	// MaxConns, when set, greets connections past this many open ones with
+	// "502 too many connections", as a provider enforcing an account limit.
+	MaxConns int
+	// CloseLag keeps a closed connection counted against MaxConns this long,
+	// as providers do while they notice the client went away.
+	CloseLag time.Duration
 }
 
 // Counters is a snapshot of what the server has served.
 type Counters struct {
 	Conns        int64
+	Rejected     int64 // Connections refused by MaxConns.
 	Stats        int64
 	StatMisses   int64
 	Bodies       int64
@@ -111,6 +118,8 @@ type Server struct {
 	aggNext time.Time
 
 	conns        atomic.Int64
+	open         atomic.Int64
+	rejected     atomic.Int64
 	stats        atomic.Int64
 	statMisses   atomic.Int64
 	bodies       atomic.Int64
@@ -203,6 +212,7 @@ func (s *Server) ResetPeakInflight() { s.peakInflight.Store(0) }
 func (s *Server) Counters() Counters {
 	return Counters{
 		Conns:        s.conns.Load(),
+		Rejected:     s.rejected.Load(),
 		Stats:        s.stats.Load(),
 		StatMisses:   s.statMisses.Load(),
 		Bodies:       s.bodies.Load(),
@@ -220,10 +230,22 @@ func (s *Server) acceptLoop() {
 			return // listener closed
 		}
 		s.conns.Add(1)
+		if limit := s.cfg.MaxConns; limit > 0 && s.open.Load() >= int64(limit) {
+			s.rejected.Add(1)
+			_, _ = conn.Write([]byte("502 too many connections\r\n"))
+			_ = conn.Close()
+			continue
+		}
+		s.open.Add(1)
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
 			s.serve(conn)
+			if lag := s.cfg.CloseLag; lag > 0 {
+				time.AfterFunc(lag, func() { s.open.Add(-1) })
+			} else {
+				s.open.Add(-1)
+			}
 		}()
 	}
 }
