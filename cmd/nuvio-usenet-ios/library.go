@@ -88,7 +88,7 @@ func start(record []byte) ([]byte, error) {
 		app.Close()
 	}()
 	current = &instance{cancel: cancel, done: done}
-	return json.Marshal(map[string]any{"protocol": 1, "port": ln.Addr().(*net.TCPAddr).Port})
+	return json.Marshal(map[string]any{"protocol": 1, "features": engine.Features, "port": ln.Addr().(*net.TCPAddr).Port})
 }
 
 // stop closes the server and its sessions and returns once they are closed.

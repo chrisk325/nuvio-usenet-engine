@@ -28,6 +28,9 @@ type Config struct {
 	HoleFilling           bool   `json:"holeFilling"`
 	MaxMissingArticles    int    `json:"maxMissingArticles"`
 	MaxConsecutiveMissing int    `json:"maxConsecutiveMissing"`
+	// NZBProxy, when set, carries the NZB download (http, https, socks5 or socks5h URL,
+	// credentials allowed), so the indexer sees the proxy's address. NNTP stays direct.
+	NZBProxy string `json:"nzbProxy,omitempty"`
 }
 
 type Tuning struct {

@@ -69,7 +69,7 @@ func run() error {
 	}
 	srv := &http.Server{Handler: app, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10, BaseContext: func(net.Listener) context.Context { return ctx }}
 	go func() { <-ctx.Done(); srv.Close() }()
-	if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"protocol": 1, "port": ln.Addr().(*net.TCPAddr).Port}); err != nil {
+	if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"protocol": 1, "features": engine.Features, "port": ln.Addr().(*net.TCPAddr).Port}); err != nil {
 		ln.Close()
 		return err
 	}

@@ -52,6 +52,17 @@ launches. Dismissing the player chooser or leaving before launch releases it.
 Fast NZB Fetch negotiates gzip through HTTP headers and preserves addon URLs,
 including signed query strings, exactly as supplied.
 
+**Indexer proxy.** A session's `config.nzbProxy` (an `http`, `https`, `socks5` or
+`socks5h` URL, credentials allowed) carries the NZB download, so the indexer sees
+the proxy's address instead of the device's. NNTP article traffic stays direct.
+The download never falls back to a direct connection: a proxy that cannot be
+reached or refuses the request fails the open with `X-Usenet-Failure: proxy`.
+The proxy may be on the user's own network (a home server or a Tailscale address);
+targets keep the self-hosted policy, checked on literal addresses and local-only
+names, redirects included, since the proxy does the DNS lookup. The readiness
+record lists `"features": ["nzbProxy"]`; older engines ignore the setting, so the
+app sends it only to an engine that names the feature.
+
 **Cache NZB Files** defaults on and is independent of result prefetching. It stores
 validated NZB playback metadata in the app's private cache directory, surviving
 session deletion and process restarts. A small plain directory addresses
