@@ -235,6 +235,7 @@ func (s *Server) open(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not create NNTP pool", 502)
 		return
 	}
+	t = t.FitConnections(req.Config, preferredConnections(providers, priorities), articleMemoryCap())
 	store := NewStore(ctx, pool, t.CacheBytes)
 	store.holes = newHolePolicy(req.Config)
 	pool.trace = trace
