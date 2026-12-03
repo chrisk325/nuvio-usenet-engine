@@ -639,7 +639,7 @@ func (c *NNTPConnection) tryNextRequest() (req *Request, ok, got bool) {
 	default:
 	}
 	select {
-	case req, ok = <-c.hotReqLane():
+	case req, ok = <-c.hotReqCh:
 		return req, ok, true
 	default:
 	}
@@ -683,23 +683,7 @@ func (c *NNTPConnection) foregroundLanes() (idleBody, hotPrio, hotReq, coldPrio,
 		return nil, nil, nil, nil, nil
 	}
 	hotPrio, coldPrio = c.prioLanes()
-	return c.idleBodyChan(), hotPrio, c.hotReqLane(), coldPrio, c.reqCh
-}
-
-// hotReqLane returns the normal-lane hot channel while nothing is outstanding
-// on this connection's wire, and nil otherwise. The client offers every normal
-// request to the hot lane first, and an unbuffered send lands on any parked
-// writer with pipeline room, busy ones included. Read-ahead bodies then queued
-// FIFO behind each other on a few sockets while the rest of the allowance sat
-// idle or undialed: a 48-connection account delivered a few connections' worth
-// of bandwidth. A busy connection reads only the cold lane, where idle slots
-// compete (and dial); pipelines deepen once every slot is busy, as for
-// priority bodies (see prioLanes).
-func (c *NNTPConnection) hotReqLane() <-chan *Request {
-	if c.hotReqCh == nil || !c.pipelineIdle() {
-		return nil
-	}
-	return c.hotReqCh
+	return c.idleBodyChan(), hotPrio, c.hotReqCh, coldPrio, c.reqCh
 }
 
 // noteDispatched records a request that has just been written to the wire in
