@@ -698,6 +698,10 @@ type FileReader struct {
 	pos    int64
 	header bool
 	fill   bool // Only selected media payload readers may substitute missing bytes.
+	// limit, when set, is the file offset this reader's request ends at
+	// (exclusive): a bounded Range. Read-ahead stops there; a player reading
+	// in parallel chunks requests the following bytes separately.
+	limit int64
 }
 
 func (f *File) Reader(ctx context.Context, ahead int) *FileReader {
@@ -726,12 +730,28 @@ func (r *FileReader) windowEnd(i int) int {
 	defer r.f.mu.RUnlock()
 	budget := r.f.store.readAheadLimit()
 	end := i
+	// next is where segment j starts: exact once learned, else estimated
+	// from wire sizes, which run slightly long. An estimate past the limit
+	// still takes one more segment, so the end of a range is never left to
+	// demand fetching; a learned start past it ends the window.
+	next, bounded, overshoot := int64(0), r.limit > 0 && r.f.segments[i].known, false
+	if bounded {
+		next = r.f.segments[i].end
+	}
 	for j := i + 1; j < len(r.f.segments) && j <= i+r.ahead; j++ {
 		s := r.f.segments[j]
 		size := s.wire
 		if s.known {
 			size = s.end - s.begin
+			next = s.begin
 		}
+		if bounded && next >= r.limit {
+			if s.known || overshoot {
+				break
+			}
+			overshoot = true
+		}
+		next += size
 		// NZB counts include encoding overhead. Capping at the largest
 		// supported article prevents pathological estimates overflowing.
 		bytes := min(max(size, 64<<10), int64(maxArticleBytes))

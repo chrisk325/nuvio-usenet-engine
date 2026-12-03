@@ -1274,6 +1274,9 @@ type ContentReader struct {
 	cipher        []byte         // Reused ciphertext buffer for encrypted 7z content.
 	inner         *ContentReader // Current 7z entry reader of nested RAR content.
 	probe         bool           // Never substitutes missing bytes: its zeros are the release's own.
+	// end, when set, is the content offset the request ends at (exclusive): a
+	// bounded Range. Read-ahead, including the next volume's, stops there.
+	end int64
 }
 
 func (c *Content) Reader(ctx context.Context, ahead int) *ContentReader {
@@ -1282,7 +1285,7 @@ func (c *Content) Reader(ctx context.Context, ahead int) *ContentReader {
 
 func (r *ContentReader) primeBoundary(e extent, pos int64) {
 	end := e.start + e.length
-	if r.content.direct != nil || r.ahead <= 0 || r.boundary != nil || end >= r.content.Size {
+	if r.content.direct != nil || r.ahead <= 0 || r.boundary != nil || end >= r.content.Size || (r.end > 0 && r.end <= end) {
 		return
 	}
 	window := min(e.file.store.readAheadLimit(), int64(r.ahead)*max(int64(1), e.file.Size()/int64(len(e.file.segments))))
@@ -1300,6 +1303,9 @@ func (r *ContentReader) primeBoundary(e extent, pos int64) {
 			return
 		}
 		work.reader = next.file.Reader(ctx, r.ahead)
+		if r.end > 0 {
+			work.reader.limit = next.offset + (r.end - end)
+		}
 		var one [1]byte
 		_, work.err = work.reader.ReadAt(one[:], next.offset)
 	}()
@@ -1377,6 +1383,10 @@ func (r *ContentReader) readRaw(p []byte, pos int64) (int, error) {
 		}
 	}
 	r.current.fill = isVideo(c.Name) && !r.probe
+	r.current.limit = 0
+	if r.end > 0 {
+		r.current.limit = e.offset + (r.end - e.start)
+	}
 	n, err := r.current.ReadAt(p[:min(int64(len(p)), e.start+e.length-pos)], e.offset+pos-e.start)
 	if len(p) > 0 && n == 0 && (err == io.EOF || err == nil) {
 		err = errInvalidArticle
