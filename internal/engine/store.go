@@ -19,6 +19,9 @@ import (
 
 const maxArticleBytes = 16 << 20
 
+// keepArrivingBytes matches the providers' AbortDrainBytes.
+const keepArrivingBytes = 1 << 20
+
 var errPrefetchYield = errors.New("prefetch yielded to playback memory reserve")
 
 type bodyClient interface {
@@ -188,8 +191,18 @@ func (s *Store) releaseReader(a *article, cancelDemand bool) {
 		a.mu.Lock()
 		done := a.done
 		failed := a.err != nil
+		// A read-ahead body already on the wire, with no more left than the
+		// pool drains rather than redial (see Providers): cancelling it saves
+		// no bandwidth and only discards bytes a player usually asks for again
+		// at once (a header probe, then playback from just past it). Let it
+		// finish into the LRU. Queued work and larger remainders are cancelled.
+		expected := a.meta.PartSize
+		if expected == 0 {
+			expected = a.meta.FileSize
+		}
+		keep := a.speculative && a.meta.FileSize != 0 && expected-int64(a.ready) <= keepArrivingBytes
 		a.mu.Unlock()
-		if s.closed || failed || (!done && (cancelDemand || a.speculative)) {
+		if s.closed || failed || (!done && !keep && (cancelDemand || a.speculative)) {
 			if !done {
 				s.stats.Cancellations++
 			}

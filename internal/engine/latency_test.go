@@ -22,7 +22,7 @@ func TestProviderSeekDrainPolicy(t *testing.T) {
 		poolDefault bool
 		conns       int64
 	}{
-		{"production ordinary article", 768 << 10, false, 2},
+		{"production ordinary article", 768 << 10, false, 1},
 		{"default ordinary article", 768 << 10, true, 1},
 		{"production large article", 4 << 20, false, 2},
 		{"default large article", 4 << 20, true, 2},
