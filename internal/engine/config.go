@@ -5,10 +5,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
-	"math"
 	"net"
 	"net/url"
-	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -64,48 +62,6 @@ func (c Config) Tuning() (Tuning, error) {
 		t.ReadAhead = c.ReadAhead
 	}
 	return t, nil
-}
-
-// maxAutoReadAhead bounds the article window chosen from the connection count.
-const maxAutoReadAhead = 128
-
-// FitConnections sizes the read-ahead window and article store to the
-// connections the preferred providers actually allow. Each prefetched article
-// occupies one connection, so a window of 16 articles can never use more than
-// 16 sockets: a 48-connection account would run at a third of its speed. An
-// explicit ReadAhead setting is kept as chosen. The store grows so the larger
-// window still fits its speculative allowance, without exceeding memoryCap
-// (0 means no cap beyond the profile's own budget).
-func (t Tuning) FitConnections(cfg Config, connections int, memoryCap int64) Tuning {
-	if cfg.ReadAhead == 0 && connections > t.ReadAhead {
-		t.ReadAhead = min(connections, maxAutoReadAhead)
-	}
-	// Articles are normally under 1 MiB, but allocate power-of-two slabs:
-	// budget 1 MiB each and keep readAheadLimit's 3/8 share for one window.
-	want := int64(t.ReadAhead) << 20 * 8 / 3
-	if want > t.CacheBytes {
-		if memoryCap > 0 {
-			want = min(want, max(t.CacheBytes, memoryCap))
-		}
-		t.CacheBytes = max(t.CacheBytes, want)
-	}
-	return t
-}
-
-// preferredConnections totals the connections of the providers that serve
-// articles first; lower-priority providers only take failover.
-func preferredConnections(providers []nntppool.Provider, priorities []int) int {
-	if len(priorities) == 0 {
-		return 0
-	}
-	preferred := slices.Min(priorities)
-	total := 0
-	for i, p := range providers {
-		if i < len(priorities) && priorities[i] == preferred {
-			total += p.Connections
-		}
-	}
-	return total
 }
 
 func Providers(servers []string, cfg Config, roots *x509.CertPool) ([]nntppool.Provider, error) {
@@ -165,12 +121,6 @@ func ProvidersWithPriorities(servers []string, cfg Config, roots *x509.CertPool)
 		return nil, nil, fmt.Errorf("Max Connections must allow at least one per server")
 	}
 	shares := shareConnections(allowances, priorities, cfg.MaxConnections)
-	// Keep as many sockets warm as the session's window will use; an automatic
-	// window follows the connection count (see FitConnections).
-	prewarm := t.ReadAhead
-	if cfg.ReadAhead == 0 {
-		prewarm = max(prewarm, min(slices.Max(shares), maxAutoReadAhead))
-	}
 	ps := make([]nntppool.Provider, 0, len(servers))
 	total := 0
 	for i, u := range urls {
@@ -180,7 +130,7 @@ func ProvidersWithPriorities(servers []string, cfg Config, roots *x509.CertPool)
 		p := nntppool.Provider{
 			Host: net.JoinHostPort(u.Hostname(), port), Name: fmt.Sprintf("server-%d", i+1),
 			Connections: connections, Inflight: t.Pipeline, StreamInflight: t.Pipeline,
-			MinConnections: min(connections, prewarm+1),
+			MinConnections: min(connections, t.ReadAhead+1),
 			SkipPing:       true, IdleTimeout: 45 * time.Second, StallTimeout: 12 * time.Second,
 			AbortDrainBytes: 64 << 10,
 		}
@@ -259,17 +209,4 @@ func ProviderPriorities(servers []string) ([]int, error) {
 		}
 	}
 	return priorities, nil
-}
-
-// articleMemoryCap is how large a session's article store may grow when the
-// connection count asks for a bigger window: the process memory limit less
-// headroom for the runtime, NZB indexes and HTTP buffers. 0 when no limit is
-// set (tests, desktop runs).
-func articleMemoryCap() int64 {
-	const headroom = 48 << 20
-	limit := debug.SetMemoryLimit(-1)
-	if limit == math.MaxInt64 || limit <= headroom {
-		return 0
-	}
-	return limit - headroom
 }
