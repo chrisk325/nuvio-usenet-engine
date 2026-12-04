@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/javi11/nntppool/v4"
 )
@@ -46,6 +47,10 @@ type article struct {
 	lru         *list.Element
 	reserved    int64
 	speculative bool
+	// unreserved marks a running fetch counted in Store.pending: its slab
+	// is not reserved yet because the yEnc header has not arrived.
+	unreserved bool  // protected by Store.mu
+	doneAt     int64 // UnixNano when the fetch finished; protected by mu
 }
 
 type Store struct {
@@ -60,6 +65,8 @@ type Store struct {
 	lru                    list.List
 	free                   map[int][][]byte
 	allocated, used, limit int64
+	lruBytes               int64 // slabs held by idle, evictable LRU history
+	pending                int   // running fetches whose slab is not reserved yet
 	active, peak           int
 	closed                 bool
 	wg                     sync.WaitGroup
@@ -113,9 +120,51 @@ func NewStore(ctx context.Context, client bodyClient, limit int64) *Store {
 // boundary, fit the speculative allowance. The store is sized to the window it
 // must carry (see Tuning.FitConnections), so no fixed cap applies here; one
 // would hold a many-connection account to a fraction of its bandwidth.
-func (s *Store) readAheadLimit() int64 { return s.limit * 3 / 8 }
+func (s *Store) readAheadLimit() int64 { return s.limit / 2 }
+
+// typicalSlab is what a fetch whose size is not known yet is assumed to
+// reserve: an ordinary ~750 KiB article in its power-of-two slab.
+const typicalSlab = 1 << 20
+
+// speculativeRoomLocked reports whether one more read-ahead article fits the
+// speculative allowance once every running fetch has reserved its slab. A
+// slab is reserved only when the body's yEnc header arrives, so without this
+// check read-ahead asked for more articles than memory holds: each excess
+// body was downloaded in full, discarded (errPrefetchYield), and fetched again
+// on demand, a full round trip each time the player reached it. Idle LRU
+// history does not count; allocation evicts it first.
+func (s *Store) speculativeRoomLocked(slab int64) bool {
+	committed := s.used - s.lruBytes + int64(s.pending)*typicalSlab
+	return committed+max(slab, typicalSlab/2) <= s.limit*3/4
+}
+
+func (s *Store) pushLRULocked(a *article) {
+	a.lru = s.lru.PushFront(a)
+	s.lruBytes += a.reserved
+}
+
+func (s *Store) removeLRULocked(a *article) {
+	if a.lru != nil {
+		s.lru.Remove(a.lru)
+		a.lru = nil
+		s.lruBytes -= a.reserved
+	}
+}
+
+func (s *Store) settleLocked(a *article) {
+	if a.unreserved {
+		a.unreserved = false
+		s.pending--
+	}
+}
 
 func (s *Store) acquire(id string, speculative bool) *article {
+	return s.acquireSized(id, speculative, typicalSlab)
+}
+
+// acquireSized is acquire with the slab the article is expected to need, from
+// its NZB size; read-ahead is skipped, not started, when that does not fit.
+func (s *Store) acquireSized(id string, speculative bool, slab int64) *article {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -141,10 +190,7 @@ func (s *Store) acquire(id string, speculative bool) *article {
 			} else {
 				s.stats.SharedJoins++
 			}
-			if a.lru != nil {
-				s.lru.Remove(a.lru)
-				a.lru = nil
-			}
+			s.removeLRULocked(a)
 			if !speculative {
 				a.speculative = false
 			}
@@ -154,11 +200,12 @@ func (s *Store) acquire(id string, speculative bool) *article {
 	}
 	// Bound pending work as well as buffers. Speculation leaves room for
 	// concurrent demand readers and may be skipped under memory pressure.
-	if speculative && s.active >= int(s.limit/(1<<20))*3/4 {
+	if speculative && (s.active >= int(s.limit/(1<<20))*3/4 || !s.speculativeRoomLocked(slab)) {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
-	a := &article{ctx: ctx, cancel: cancel, store: s, id: id, refs: 1, speculative: speculative}
+	a := &article{ctx: ctx, cancel: cancel, store: s, id: id, refs: 1, speculative: speculative, unreserved: true}
+	s.pending++
 	a.cond = sync.NewCond(&a.mu)
 	s.entries[id] = a
 	s.stats.Downloads++
@@ -221,7 +268,7 @@ func (s *Store) releaseReader(a *article, cancelDemand bool) {
 			// too. Keep a completed article addressable until allocation needs its
 			// slab; immediate recycling retains the same RAM in free, loses a
 			// possible cache hit, and cannot reclaim an unfinished producer safely.
-			a.lru = s.lru.PushFront(a)
+			s.pushLRULocked(a)
 		}
 	}
 	s.cond.Broadcast()
@@ -229,10 +276,7 @@ func (s *Store) releaseReader(a *article, cancelDemand bool) {
 }
 
 func (s *Store) recycleLocked(a *article) {
-	if a.lru != nil {
-		s.lru.Remove(a.lru)
-		a.lru = nil
-	}
+	s.removeLRULocked(a)
 	if s.entries[a.id] == a {
 		delete(s.entries, a.id)
 	}
@@ -304,6 +348,7 @@ func (s *Store) allocate(a *article, size int64) error {
 	}
 	a.reserved = int64(n)
 	s.used += int64(n)
+	s.settleLocked(a)
 	return nil
 }
 
@@ -374,9 +419,11 @@ func (s *Store) fetch(a *article, speculative bool) {
 		}
 	}
 	a.done = true
+	a.doneAt = time.Now().UnixNano()
 	a.cond.Broadcast()
 	a.mu.Unlock()
 	s.mu.Lock()
+	s.settleLocked(a)
 	if errors.Is(a.err, nntppool.ErrArticleNotFound) && a.ctx.Err() == nil {
 		s.missing[a.id] = true
 	}
@@ -385,7 +432,7 @@ func (s *Store) fetch(a *article, speculative bool) {
 		if a.err != nil || s.closed {
 			s.recycleLocked(a)
 		} else if a.lru == nil {
-			a.lru = s.lru.PushFront(a)
+			s.pushLRULocked(a)
 		}
 	}
 	s.cond.Broadcast()

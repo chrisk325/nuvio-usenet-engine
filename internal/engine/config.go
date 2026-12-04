@@ -69,6 +69,15 @@ func (c Config) Tuning() (Tuning, error) {
 // maxAutoReadAhead bounds the article window chosen from the connection count.
 const maxAutoReadAhead = 128
 
+// autoWindowPerConnection is how many read-ahead articles the automatic
+// window keeps per provider connection. With one article per connection each
+// socket sits idle for a full round trip between articles, so throughput is
+// capped at connections x article size / time to first byte: 20 connections
+// at a 2 s first byte deliver ~60 Mbps, under a UHD remux's bitrate. Two keep
+// the next request queued on every connection (they pipeline), hiding the
+// round trip; the store's byte limit still bounds the window.
+const autoWindowPerConnection = 2
+
 // FitConnections sizes the read-ahead window and article store to the
 // connections the preferred providers actually allow. Each prefetched article
 // occupies one connection, so a window of 16 articles can never use more than
@@ -77,12 +86,12 @@ const maxAutoReadAhead = 128
 // window still fits its speculative allowance, without exceeding memoryCap
 // (0 means no cap beyond the profile's own budget).
 func (t Tuning) FitConnections(cfg Config, connections int, memoryCap int64) Tuning {
-	if cfg.ReadAhead == 0 && connections > t.ReadAhead {
-		t.ReadAhead = min(connections, maxAutoReadAhead)
+	if cfg.ReadAhead == 0 && connections*autoWindowPerConnection > t.ReadAhead {
+		t.ReadAhead = min(connections*autoWindowPerConnection, maxAutoReadAhead)
 	}
 	// Articles are normally under 1 MiB, but allocate power-of-two slabs:
-	// budget 1 MiB each and keep readAheadLimit's 3/8 share for one window.
-	want := int64(t.ReadAhead) << 20 * 8 / 3
+	// budget 1 MiB each and keep readAheadLimit's half share for one window.
+	want := int64(t.ReadAhead) << 20 * 2
 	if want > t.CacheBytes {
 		if memoryCap > 0 {
 			want = min(want, max(t.CacheBytes, memoryCap))
