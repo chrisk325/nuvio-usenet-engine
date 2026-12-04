@@ -473,6 +473,13 @@ func (a *article) Write(p []byte) (int, error) {
 	return n, nil
 }
 
+// awaitingHeader reports whether metadata would still wait for the yEnc header.
+func (a *article) awaitingHeader() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.meta.FileSize == 0 && a.err == nil && !a.done
+}
+
 func (a *article) metadata(ctx context.Context) (nntppool.YEncMeta, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
