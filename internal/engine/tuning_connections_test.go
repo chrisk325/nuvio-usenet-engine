@@ -11,12 +11,13 @@ func TestFitConnectionsScalesWindowToConnections(t *testing.T) {
 		wantAhead   int
 		wantCache   int64
 	}{
-		{"few connections keep profile", Config{}, 10, 96 << 20, 16, 64 << 20},
-		{"48 connections balanced", Config{}, 48, 96 << 20, 48, 96 << 20},
-		{"48 connections throughput", Config{Profile: "throughput"}, 48, 176 << 20, 48, 128 << 20},
-		{"no memory cap", Config{}, 48, 0, 48, 128 << 20},
+		{"few connections keep profile", Config{}, 6, 96 << 20, 16, 64 << 20},
+		{"two articles per connection", Config{}, 10, 96 << 20, 20, 64 << 20},
+		{"48 connections balanced", Config{}, 48, 96 << 20, 96, 96 << 20},
+		{"48 connections throughput", Config{Profile: "throughput"}, 48, 176 << 20, 96, 176 << 20},
+		{"no memory cap", Config{}, 48, 0, 96, 192 << 20},
 		{"explicit read-ahead kept", Config{ReadAhead: 8}, 48, 96 << 20, 8, 64 << 20},
-		{"bounded", Config{}, 1000, 0, maxAutoReadAhead, maxAutoReadAhead << 20 * 8 / 3},
+		{"bounded", Config{}, 1000, 0, maxAutoReadAhead, maxAutoReadAhead << 20 * 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base, err := tc.cfg.Tuning()

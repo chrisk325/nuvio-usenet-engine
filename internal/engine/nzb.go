@@ -774,14 +774,25 @@ func (r *FileReader) trim(i int) {
 	}
 }
 
+// prefetchRetryDelay spaces read-ahead's new attempts at an article whose
+// fetch failed for a transient reason, so an outage does not spin requests.
+const prefetchRetryDelay = int64(750 * time.Millisecond)
+
 func (r *FileReader) get(i int, spec bool) *article {
 	if a := r.leases[i]; a != nil {
-		if spec {
-			return a
-		}
 		a.mu.Lock()
 		failed := a.err != nil
+		// A read-ahead article that failed for a transient reason (a reset,
+		// a stall timeout, a yield to the memory reserve) is fetched again
+		// by read-ahead. Kept as it was, it waited for the player to reach
+		// it and then cost a full round trip with playback blocked on it.
+		retry := failed && a.done && time.Now().UnixNano()-a.doneAt >= prefetchRetryDelay &&
+			permanentStreamFailure(a.err) == "" && r.ctx.Err() == nil &&
+			!errors.Is(a.err, context.Canceled) && !errors.Is(a.err, context.DeadlineExceeded)
 		a.mu.Unlock()
+		if spec && !retry {
+			return a
+		}
 		if !failed {
 			r.f.store.mu.Lock()
 			a.speculative = false
@@ -791,7 +802,18 @@ func (r *FileReader) get(i int, spec bool) *article {
 		r.release(a)
 		delete(r.leases, i)
 	}
-	a := r.f.store.acquire(r.f.segments[i].id, spec)
+	slab := int64(typicalSlab)
+	if spec {
+		r.f.mu.RLock()
+		seg := r.f.segments[i]
+		r.f.mu.RUnlock()
+		size := seg.wire
+		if seg.known {
+			size = seg.end - seg.begin
+		}
+		slab = slabSize(size)
+	}
+	a := r.f.store.acquireSized(r.f.segments[i].id, spec, slab)
 	if a != nil {
 		r.leases[i] = a
 	}
