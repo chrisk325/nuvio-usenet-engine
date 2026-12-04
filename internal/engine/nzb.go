@@ -725,7 +725,12 @@ func (r *FileReader) release(a *article) {
 // Bound each window by count AND estimated bytes. Two windows at a RAR
 // boundary fit in the store's speculative allowance; the store still enforces
 // its hard allocation limit if NZB byte estimates understate decoded sizes.
-func (r *FileReader) windowEnd(i int) int {
+func (r *FileReader) windowEnd(i int) int { return r.windowEndFrom(i, -1) }
+
+// windowEndFrom is windowEnd for a reader at from, an offset inside segment i
+// (-1 when unknown). A bounded range whose segment i is not learned yet is
+// then bounded from there: segment i ends at most its wire size past from.
+func (r *FileReader) windowEndFrom(i int, from int64) int {
 	r.f.mu.RLock()
 	defer r.f.mu.RUnlock()
 	budget := r.f.store.readAheadLimit()
@@ -734,9 +739,13 @@ func (r *FileReader) windowEnd(i int) int {
 	// from wire sizes, which run slightly long. An estimate past the limit
 	// still takes one more segment, so the end of a range is never left to
 	// demand fetching; a learned start past it ends the window.
-	next, bounded, overshoot := int64(0), r.limit > 0 && r.f.segments[i].known, false
-	if bounded {
-		next = r.f.segments[i].end
+	next, bounded, overshoot := int64(0), false, false
+	if r.limit > 0 {
+		if s := r.f.segments[i]; s.known {
+			next, bounded = s.end, true
+		} else if from >= 0 {
+			next, bounded = from+s.wire, true
+		}
 	}
 	for j := i + 1; j < len(r.f.segments) && j <= i+r.ahead; j++ {
 		s := r.f.segments[j]
@@ -820,6 +829,15 @@ func (r *FileReader) get(i int, spec bool) *article {
 	return a
 }
 
+// prefetch leases the read-ahead window after segment i for a reader at from
+// (see windowEndFrom).
+func (r *FileReader) prefetch(i int, from int64) {
+	end := r.windowEndFrom(i, from)
+	for j := i + 1; j <= end; j++ {
+		r.get(j, true)
+	}
+}
+
 func (r *FileReader) ReadAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -854,6 +872,15 @@ func (r *FileReader) ReadAt(p []byte, off int64) (int, error) {
 		a := r.get(i, false)
 		if a == nil {
 			return 0, context.Canceled
+		}
+		// Start the read-ahead window together with the demand fetch. Started
+		// only once this article's yEnc header arrived, every new request (the
+		// first read, each seek, each chunk of a player reading in parallel
+		// ranges) left all other connections idle for a full round trip. The
+		// window starts from the located estimate; the learned layout below
+		// trims and extends it.
+		if r.ahead > 0 && a.awaitingHeader() {
+			r.prefetch(i, off)
 		}
 		m, err := a.metadata(r.ctx)
 		if err != nil {
@@ -893,10 +920,7 @@ func (r *FileReader) ReadAt(p []byte, off int64) (int, error) {
 		}
 		// Only the active Range's window is prefetched. Closing/cancelling it
 		// releases leases without disrupting overlapping live Range readers.
-		end := r.windowEnd(i)
-		for j := i + 1; j <= end; j++ {
-			r.get(j, true)
-		}
+		r.prefetch(i, -1)
 		return a.readAt(r.ctx, p[:min(int64(len(p)), seg.end-off)], off-seg.begin)
 	}
 	return 0, fmt.Errorf("%w: NZB layout does not cover requested offset", errInvalidArticle)
