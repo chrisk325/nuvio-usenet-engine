@@ -66,8 +66,10 @@ func (c Config) Tuning() (Tuning, error) {
 	return t, nil
 }
 
-// maxAutoReadAhead bounds the article window chosen from the connection count.
-const maxAutoReadAhead = 128
+// maxAutoReadAhead bounds the article window chosen from the connection count:
+// two articles per connection for up to 128 connections, which at ~2 MiB of
+// store each, uses up to the app's largest (512 MiB) memory target.
+const maxAutoReadAhead = 256
 
 // autoWindowPerConnection is how many read-ahead articles the automatic
 // window keeps per provider connection. With one article per connection each
