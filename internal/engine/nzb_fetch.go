@@ -74,6 +74,10 @@ func nzbFetchReason(ctx context.Context, err error) error {
 	case errors.Is(err, errInvalidNZBRedirect):
 		return &nzbFetchFailure{"the NZB link redirected to an address that cannot be downloaded", err}
 	}
+	var lookup *nzbLookupError
+	if errors.As(err, &lookup) {
+		return &nzbFetchFailure{lookup.describe(), err}
+	}
 	var dns *net.DNSError
 	if errors.As(err, &dns) {
 		if dns.IsNotFound {
