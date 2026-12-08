@@ -692,6 +692,10 @@ type FileReader struct {
 	pos    int64
 	header bool
 	fill   bool // Only selected media payload readers may substitute missing bytes.
+	// guard, when set, may refuse to fill [begin, end) of this file with zeros;
+	// padded learns each range that is filled.
+	guard  func(begin, end int64) error
+	padded func(begin, end int64)
 	// limit, when set, is the file offset this reader's request ends at
 	// (exclusive): a bounded Range. Read-ahead stops there; a player reading
 	// in parallel chunks requests the following bytes separately.
@@ -853,6 +857,9 @@ func (r *FileReader) ReadAt(p []byte, off int64) (int, error) {
 	}
 	if r.fill {
 		if span, ok := r.f.store.holes.lookup(r.f, off); ok {
+			if r.padded != nil {
+				r.padded(span.begin, span.end)
+			}
 			return fillHole(p, off, span)
 		}
 	}
@@ -891,8 +898,16 @@ func (r *FileReader) ReadAt(p []byte, off int64) (int, error) {
 					lo = span.last + 1
 					continue
 				}
+				if r.guard != nil {
+					if err := r.guard(span.begin, span.end); err != nil {
+						return 0, err
+					}
+				}
 				if err := r.f.store.holes.accept(r.f, span); err != nil {
 					return 0, err
+				}
+				if r.padded != nil {
+					r.padded(span.begin, span.end)
 				}
 				return fillHole(p, off, span)
 			}

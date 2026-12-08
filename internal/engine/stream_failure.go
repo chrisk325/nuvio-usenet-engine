@@ -17,6 +17,8 @@ func permanentStreamFailure(err error) string {
 	switch {
 	case errors.Is(err, nntppool.ErrArticleNotFound):
 		return "missing-article"
+	case errors.Is(err, errHoleCritical):
+		return "missing-article"
 	case errors.Is(err, errHoleLimit):
 		return "hole-limit"
 	case errors.Is(err, errInvalidArticle), errors.Is(err, nntppool.ErrCRCMismatch), errors.Is(err, nntppool.ErrInvalidYEnc),

@@ -35,6 +35,10 @@ type Config struct {
 	// missing; rebuilt articles are kept on disk and read as if a provider had
 	// them. Each repair downloads at least the release's full size.
 	Par2Repair bool `json:"par2Repair,omitempty"`
+	// MatroskaHoleFill rewrites the bytes hole filling gives a Matroska file as
+	// EBML Void elements a demuxer skips, rather than zeros it may fail on. On
+	// unless set to false; it only matters with HoleFilling.
+	MatroskaHoleFill *bool `json:"matroskaHoleFill,omitempty"`
 	// NZBProxy, when set, carries the NZB download (http, https, socks5 or socks5h URL,
 	// credentials allowed), so the indexer sees the proxy's address. NNTP stays direct.
 	NZBProxy string `json:"nzbProxy,omitempty"`

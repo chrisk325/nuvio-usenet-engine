@@ -52,6 +52,8 @@ type Session struct {
 	repairs   *repairManager
 	repairKey string
 	repair    atomic.Pointer[sessionRepair]
+	// voids rewrites what the selected Matroska file lost to zeros as Void elements.
+	voids bool
 }
 
 // sessionRepair is what queueing a session's release for repair takes.
@@ -133,6 +135,7 @@ func (s *Server) repaired(key string, ids []string) {
 			defer f.mu.RUnlock()
 			return i < len(f.segments) && rebuilt[f.segments[i].id]
 		})
+		v.content.damageState().reset()
 		v.failure.clearMissing()
 	}
 }
@@ -361,6 +364,11 @@ func (s *Server) open(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		err = checkBlankContent(ctx, v.content)
 	}
+	if err == nil {
+		c := v.content
+		v.voids = req.Config.HoleFilling && (req.Config.MatroskaHoleFill == nil || *req.Config.MatroskaHoleFill) &&
+			isMatroskaName(c.Name) && c.aes == nil && c.nested == nil
+	}
 	trace.mark("content_selected")
 	if err != nil {
 		// Network errors can contain URLs/message IDs. Only our actionable
@@ -502,7 +510,11 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	reader.warmup = session.warmup
 	reader.end = boundedRangeEnd(r)
 	defer reader.Close()
-	serveMedia(w, r, session.content.Name, session.trace.reader(reader), &session.failure)
+	var served io.ReadSeeker = session.trace.reader(reader)
+	if session.voids {
+		served = newVoidReader(served, session.content.damageState(), session.content.Size)
+	}
+	serveMedia(w, r, session.content.Name, served, &session.failure)
 }
 
 // boundedRangeEnd is the exclusive end of a single bounded Range request

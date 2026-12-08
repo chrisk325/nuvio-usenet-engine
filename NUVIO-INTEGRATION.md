@@ -228,10 +228,26 @@ into the caller's buffer, with exact byte count and all later offsets preserved;
 it does not allocate an additional article/video cache. Unprovable spans fail.
 NZBs with missing segment numbers continue to be rejected during parsing.
 
-Filling cannot restore missing audio/video or container structures. It can cause
-visible/audible glitches, and strict demuxers can still reject damaged container
-headers. This implements bounded byte substitution, not PAR2 reconstruction or
-Matroska Void rewriting. If filling exceeds either limit, normal terminal failure
+Filling never puts zeros where a player needs the container's structure before
+any frame: a Matroska file's header up to the end of its Tracks, an MP4's `ftyp`
+and `moov` (or, with `moov` last, everything after `mdat`), an AVI's headers up to
+its `movi` list. These are found from the file's first bytes as playback reads
+them; a miss there fails as a missing article. Until the head is read, or for
+other formats, only the file's first bytes are kept from zeros.
+
+In a Matroska file (`.mkv`, `.mka`, `.mk3d`, `.webm`), the zeros are then served
+rewritten as EBML a demuxer skips (`config.matroskaHoleFill`, on unless set to
+`false`; ported from AIOStreams' engine). Zeros inside a frame stay, except a
+block's first payload byte, which becomes its track number; from the first element
+boundary inside damage, Void elements cover each enclosing element to its end;
+damage that outlives its Cluster becomes one Void to the next valid Cluster, found
+at most 16 MiB ahead. The output is exactly as long as the file, so offsets and
+overlapping ranges agree, and a range starting where a Void was placed gets the
+same Void. What can't be rewritten (damage inside an element header or under an
+unknown-size element) is served as zeros, as before.
+
+Filling cannot restore missing audio or video: the damaged frames are lost, and
+playback can glitch there. PAR2 reconstruction is separate: see **Rebuild from PAR2**. If filling exceeds either limit, normal terminal failure
 and source fallback take over. Diagnostics include `filledArticles`,
 `streamFailure`, and a fixed failure category on failed startup range reads.
 

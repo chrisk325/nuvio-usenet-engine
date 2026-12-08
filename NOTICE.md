@@ -32,6 +32,15 @@ the first pass, which runs again if one turns out to lie in a slice it already
 folded; rebuilt articles are kept in their own folder beside the NZB cache and
 served through the session's article client.
 
+Matroska hole rewriting and container protection (`internal/engine/ebml_fill.go`,
+`container_damage.go`) are a Go port of `usenet/src/ebml`, `usenet/src/container.rs`
+and the critical-range rule of `usenet/src/holes.rs` from the same commit, under
+the same terms. Local changes: held bytes are kept as copies rather than counted
+zeros; the damage limits stay this engine's own (the user's article counts) in
+place of AIOStreams' fixed byte and share limits; a file whose head is unread or
+of an unknown format keeps only its first bytes, as well as its first article,
+from zeros.
+
 AltMount's stored archive fixtures and NNTP test server are included under its
 MIT license. `third_party` retains upstream source notices. `licenses` is an APK
 assets source directory; Android packages these notices with the engine.

@@ -15,7 +15,7 @@ import (
 // Features lists what this engine understands beyond protocol 1, in its readiness
 // record. Older engines ignore unknown session settings, so the app sends a proxy
 // only to an engine that names "nzbProxy" here.
-var Features = []string{"nzbProxy", "dnsOverHttps", "par2Repair"}
+var Features = []string{"nzbProxy", "dnsOverHttps", "par2Repair", "matroskaHoleFill"}
 
 // errNZBProxy reports that the configured NZB proxy could not be used. The
 // download never falls back to a direct connection, which would show the

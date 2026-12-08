@@ -815,6 +815,8 @@ type Content struct {
 	stored       string // The entry's name in the archive, when Name adds an extension (typeByContent).
 	layoutNS     atomic.Int64
 	layoutWaitNS atomic.Int64
+	damageOnce   sync.Once
+	damage       *contentDamage // What playback filled with zeros, in the content's own offsets.
 }
 
 // entryName is the name the archive's headers give the entry.
@@ -1279,6 +1281,12 @@ type ContentReader struct {
 	end int64
 }
 
+// damageState is what playing the content has filled with zeros so far.
+func (c *Content) damageState() *contentDamage {
+	c.damageOnce.Do(func() { c.damage = &contentDamage{size: c.Size} })
+	return c.damage
+}
+
 func (c *Content) Reader(ctx context.Context, ahead int) *ContentReader {
 	return &ContentReader{content: c, ctx: ctx, ahead: ahead}
 }
@@ -1345,6 +1353,10 @@ func (r *ContentReader) Read(p []byte) (int, error) {
 		return r.readDecrypted(p)
 	}
 	n, err := r.readRaw(p, r.pos)
+	if n > 0 && !r.probe {
+		// Its first bytes show where the container keeps what a player can't lose.
+		c.damageState().learnHead(r.pos, p[:n])
+	}
 	r.pos += int64(n)
 	return n, err
 }
@@ -1383,6 +1395,23 @@ func (r *ContentReader) readRaw(p []byte, pos int64) (int, error) {
 		}
 	}
 	r.current.fill = isVideo(c.Name) && !r.probe
+	r.current.guard, r.current.padded = nil, nil
+	if r.current.fill && c.aes == nil {
+		// Zeros are judged and recorded where they land in the content: its container's
+		// critical parts take none, and the Matroska rewriter covers what it does take.
+		d, lo, hi, start := c.damageState(), e.offset, e.offset+e.length, e.start
+		clip := func(b, end int64) (int64, int64) {
+			b, end = max(b, lo), min(end, hi)
+			return start + b - lo, start + end - lo
+		}
+		r.current.guard = func(b, end int64) error {
+			if b, end = clip(b, end); b >= end {
+				return nil
+			}
+			return d.allow(b, end)
+		}
+		r.current.padded = func(b, end int64) { d.pad(clip(b, end)) }
+	}
 	r.current.limit = 0
 	if r.end > 0 {
 		r.current.limit = e.offset + (r.end - e.start)
