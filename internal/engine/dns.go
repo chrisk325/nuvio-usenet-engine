@@ -192,31 +192,88 @@ func nzbDial(allowPrivate bool, resolver *nzbResolver, direct func(context.Conte
 		if provider := dnsPreference(ctx); provider != "" {
 			addresses, err := resolver.lookup(ctx, provider, host)
 			var dnsErr *net.DNSError
+			outcome := dohUnreachable
 			switch {
 			case err == nil:
 				return dialAddresses(ctx, network, port, addresses, direct)
 			case errors.As(err, &dnsErr) && dnsErr.IsNotFound:
 				// The app's provider does not know it either; the system resolver may (a local name).
+				outcome = dohNotFound
 			case ctx.Err() != nil:
 				return nil, err
 			}
-			return direct(ctx, network, address)
+			conn, err := direct(ctx, network, address)
+			return conn, withLookupOutcome(err, host, outcome)
 		}
 		conn, err := direct(ctx, network, address)
 		var dnsErr *net.DNSError
-		if err == nil || !errors.As(err, &dnsErr) || !dnsErr.IsNotFound || !strings.Contains(strings.Trim(host, "."), ".") || ctx.Err() != nil {
+		if err == nil || !errors.As(err, &dnsErr) || !dnsErr.IsNotFound || ctx.Err() != nil {
 			return conn, err
 		}
+		if !strings.Contains(strings.Trim(host, "."), ".") {
+			return nil, withLookupOutcome(err, host, dohLocalName)
+		}
+		outcome := dohUnreachable
 		for _, provider := range resolver.fallback {
 			addresses, lookupErr := resolver.lookup(ctx, provider, host)
 			if lookupErr == nil {
 				return dialAddresses(ctx, network, port, addresses, direct)
 			}
-			if errors.As(lookupErr, &dnsErr) && dnsErr.IsNotFound || ctx.Err() != nil {
+			if errors.As(lookupErr, &dnsErr) && dnsErr.IsNotFound {
+				outcome = dohNotFound
+				break
+			}
+			if ctx.Err() != nil {
 				break
 			}
 		}
-		return nil, err
+		return nil, withLookupOutcome(err, host, outcome)
+	}
+}
+
+// dohOutcome is what DNS over HTTPS said about a name the system did not find.
+type dohOutcome int
+
+const (
+	dohNotFound    dohOutcome = iota // It does not know the name either.
+	dohUnreachable                   // No provider could be reached.
+	dohLocalName                     // A single-label name, never sent to public DNS.
+)
+
+// nzbLookupError is a name the NZB download could not find, with where it
+// was looked for, so the reason the app shows tells a blocked name from one
+// that only a home network knows.
+type nzbLookupError struct {
+	host    string
+	outcome dohOutcome
+	cause   error
+}
+
+func (e *nzbLookupError) Error() string { return e.cause.Error() }
+func (e *nzbLookupError) Unwrap() error { return e.cause }
+
+func withLookupOutcome(err error, host string, outcome dohOutcome) error {
+	var dnsErr *net.DNSError
+	if err == nil || !errors.As(err, &dnsErr) || !dnsErr.IsNotFound {
+		return err
+	}
+	return &nzbLookupError{host: host, outcome: outcome, cause: err}
+}
+
+// describe names the host and where it was looked for. A host name is not
+// secret, unlike the rest of an NZB link.
+func (e *nzbLookupError) describe() string {
+	host := e.host
+	if len(host) > 80 || strings.ContainsAny(host, "<>@/ ") {
+		host = "the NZB server"
+	}
+	switch e.outcome {
+	case dohNotFound:
+		return host + " does not exist in public DNS either; the addon links to a name only its own network knows"
+	case dohLocalName:
+		return host + " is a local name that only the addon's own network knows"
+	default:
+		return host + " was not found, and DNS over HTTPS could not be reached to check it"
 	}
 }
 

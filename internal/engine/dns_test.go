@@ -103,7 +103,7 @@ func TestNZBHostUnknownEverywhereStillReportsNotFound(t *testing.T) {
 	client := clientWith(nzbDial(true, resolver, notFoundDirect("gone.example", true)))
 	defer client.CloseIdleConnections()
 	_, err := FetchNZB(context.Background(), client, "http://gone.example/get", nil, nil, false)
-	if err == nil || err.Error() != "could not download NZB: the NZB server's name was not found" || queries.Load() == 0 {
+	if err == nil || err.Error() != "could not download NZB: gone.example does not exist in public DNS either; the addon links to a name only its own network knows" || queries.Load() == 0 {
 		t.Fatalf("queries=%d err=%v", queries.Load(), err)
 	}
 }
@@ -114,7 +114,7 @@ func TestNZBLocalNamesAreNotSentToPublicDNS(t *testing.T) {
 	client := clientWith(nzbDial(true, resolver, notFoundDirect("aiostreams", true)))
 	defer client.CloseIdleConnections()
 	_, err := FetchNZB(context.Background(), client, "http://aiostreams:3000/get", nil, nil, false)
-	if err == nil || queries.Load() != 0 {
+	if err == nil || queries.Load() != 0 || err.Error() != "could not download NZB: aiostreams is a local name that only the addon's own network knows" {
 		t.Fatalf("queries=%d err=%v", queries.Load(), err)
 	}
 }
@@ -163,5 +163,18 @@ func TestDNSPreferenceIgnoresUnknownProviders(t *testing.T) {
 	}
 	if got := dnsPreference(withDNSPreference(context.Background(), "quad9")); got != "quad9" {
 		t.Fatal(got)
+	}
+}
+
+func TestNZBLookupSaysWhenDNSOverHTTPSCouldNotBeReached(t *testing.T) {
+	var queries atomic.Int32
+	srv, resolver := fakeDoH(t, nil, &queries)
+	srv.Close()
+	client := clientWith(nzbDial(true, resolver, notFoundDirect("blocked.example", true)))
+	defer client.CloseIdleConnections()
+	_, err := FetchNZB(context.Background(), client, "http://blocked.example/get", nil, nil, false)
+	want := "could not download NZB: blocked.example was not found, and DNS over HTTPS could not be reached to check it"
+	if err == nil || err.Error() != want {
+		t.Fatalf("err=%v", err)
 	}
 }
