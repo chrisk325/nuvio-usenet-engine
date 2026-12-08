@@ -465,16 +465,10 @@ func fetchNZB(ctx context.Context, client *http.Client, raw string, headers map[
 		return nil, refusedError(until)
 	}
 	trace.mark("nzb_fetch_started")
-	resp, err := safeClient.Do(req)
+	resp, err := doNZBRequest(ctx, &safeClient, req)
 	trace.mark("nzb_response_headers")
 	if err != nil {
-		if errors.Is(err, errPrivateNetwork) {
-			return nil, errPrivateNetwork
-		}
-		if errors.Is(err, errNZBProxy) {
-			return nil, errNZBProxy
-		}
-		return nil, errors.New("could not download NZB")
+		return nil, nzbFetchError(ctx, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusTooManyRequests && refusals != nil {

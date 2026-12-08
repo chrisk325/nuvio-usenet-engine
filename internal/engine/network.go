@@ -100,16 +100,22 @@ func sameOrigin(a, b *url.URL) bool {
 	return a.Scheme == b.Scheme && strings.EqualFold(a.Hostname(), b.Hostname()) && port(a) == port(b)
 }
 
+var (
+	errTooManyNZBRedirects = errors.New("too many NZB redirects")
+	errInvalidNZBRedirect  = errors.New("invalid NZB redirect")
+)
+
 func nzbRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
-		return errors.New("too many NZB redirects")
+		return errTooManyNZBRedirects
 	}
 	if req.URL.Scheme != "http" && req.URL.Scheme != "https" || req.URL.User != nil {
-		return errors.New("invalid NZB redirect")
+		return errInvalidNZBRedirect
 	}
-	if len(via) > 0 && via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme != "https" {
-		return errors.New("insecure NZB redirect")
-	}
+	// An HTTPS link that redirects to plain HTTP is followed, as browsers and
+	// Stremio follow it: self-hosted addons and indexers behind a reverse proxy
+	// often build their download links with http://. The scheme change makes
+	// the hop cross-origin below, so the addon's headers are not sent over it.
 	// Go forwards custom headers, and even Authorization to subdomains. Keep
 	// addon headers only while the entire chain remains on the original origin.
 	// The User-Agent holds no secret: indexers that hand downloads to another
@@ -142,8 +148,14 @@ func nzbHTTPClient(base *http.Client, allowPrivate bool) *http.Client {
 	client.Transport = t
 	client.CheckRedirect = nzbRedirect
 	client.Jar = nil
+	// Addons and NZB proxies often fetch the release from an indexer before they
+	// answer, which can take longer than the 30 s a provider gets. The open
+	// request's own cancellation and the client timeout still bound the wait.
+	t.ResponseHeaderTimeout = nzbResponseHeaderTimeout
 	if client.Timeout == 0 {
 		client.Timeout = 2 * time.Minute
 	}
 	return &client
 }
+
+const nzbResponseHeaderTimeout = 100 * time.Second
