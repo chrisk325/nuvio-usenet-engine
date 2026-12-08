@@ -33,6 +33,9 @@ type Config struct {
 	// NZBProxy, when set, carries the NZB download (http, https, socks5 or socks5h URL,
 	// credentials allowed), so the indexer sees the proxy's address. NNTP stays direct.
 	NZBProxy string `json:"nzbProxy,omitempty"`
+	// DNSOverHTTPS is the app's DNS provider (cloudflare, google, adguard or quad9),
+	// asked first for NZB hosts. Empty or "system" keeps the system resolver first.
+	DNSOverHTTPS string `json:"dnsOverHttps,omitempty"`
 }
 
 type Tuning struct {
