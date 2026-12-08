@@ -30,6 +30,11 @@ type Config struct {
 	HoleFilling           bool   `json:"holeFilling"`
 	MaxMissingArticles    int    `json:"maxMissingArticles"`
 	MaxConsecutiveMissing int    `json:"maxConsecutiveMissing"`
+	// Par2Repair rebuilds articles the providers have lost from the PAR2 files
+	// posted with the release, in the background, once playback finds some
+	// missing; rebuilt articles are kept on disk and read as if a provider had
+	// them. Each repair downloads at least the release's full size.
+	Par2Repair bool `json:"par2Repair,omitempty"`
 	// NZBProxy, when set, carries the NZB download (http, https, socks5 or socks5h URL,
 	// credentials allowed), so the indexer sees the proxy's address. NNTP stays direct.
 	NZBProxy string `json:"nzbProxy,omitempty"`

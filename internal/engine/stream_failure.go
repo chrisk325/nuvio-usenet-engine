@@ -40,6 +40,16 @@ type streamFailure struct {
 }
 
 func (f *streamFailure) get() string { f.mu.Lock(); defer f.mu.Unlock(); return f.kind }
+
+// clearMissing forgets a failure that missing articles caused, once a repair
+// rebuilt them.
+func (f *streamFailure) clearMissing() {
+	f.mu.Lock()
+	if f.kind == "missing-article" || f.kind == "hole-limit" {
+		f.kind = ""
+	}
+	f.mu.Unlock()
+}
 func (f *streamFailure) record(err error) {
 	kind := permanentStreamFailure(err)
 	if kind == "" {

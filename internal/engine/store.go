@@ -72,6 +72,8 @@ type Store struct {
 	wg                     sync.WaitGroup
 	stats                  storeStats
 	nzb                    *nzbSnapshot // Metadata descriptor, owned by this session.
+	// onMissing, when set, hears of each article found missing everywhere.
+	onMissing func(id string)
 }
 
 type storeStats struct {
@@ -424,8 +426,13 @@ func (s *Store) fetch(a *article, speculative bool) {
 	a.mu.Unlock()
 	s.mu.Lock()
 	s.settleLocked(a)
+	missing := false
 	if errors.Is(a.err, nntppool.ErrArticleNotFound) && a.ctx.Err() == nil {
+		missing = !s.missing[a.id]
 		s.missing[a.id] = true
+	}
+	if missing && s.onMissing != nil {
+		go s.onMissing(a.id)
 	}
 	s.active--
 	if a.refs == 0 {
@@ -559,4 +566,32 @@ func (s *Store) Close() {
 	if nzb != nil {
 		nzb.Close()
 	}
+}
+
+// missingIDs copies the articles found missing everywhere.
+func (s *Store) missingIDs() map[string]bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]bool, len(s.missing))
+	for id := range s.missing {
+		out[id] = true
+	}
+	return out
+}
+
+// forgetMissing lets ids be read again: a repair rebuilt them.
+func (s *Store) forgetMissing(ids map[string]bool) {
+	s.mu.Lock()
+	for id := range ids {
+		delete(s.missing, id)
+		if a := s.entries[id]; a != nil {
+			a.mu.Lock()
+			failed := a.err != nil
+			a.mu.Unlock()
+			if failed {
+				delete(s.entries, id)
+			}
+		}
+	}
+	s.mu.Unlock()
 }

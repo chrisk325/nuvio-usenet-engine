@@ -129,6 +129,29 @@ The engine adapts AltMount's progressive shared-article model, NNTP pool, NZB
 planning, archive strategy and volume naming. See [NOTICE.md](NOTICE.md) for
 versions, licenses and the local pool corrections.
 
+**Rebuild from PAR2** (`config.par2Repair`, off by default) rebuilds articles
+every provider has lost from the PAR2 files posted with the release, as
+AIOStreams' engine does. When playback, or a failed open, finds an article
+missing everywhere and the release has PAR2 files, a repair is queued; repairs
+run one at a time in the background, on the pool's background lane, so a stream
+keeps its connections. A repair checks every data article (STAT), reads the PAR2
+index, takes recovery blocks for the slices lost, reads every file the set covers
+and solves for the lost slices in GF(2^16). Its rows use up to half the session's
+article memory; when that is too little it covers each slice in windows, reading
+the release more than once (at most as many passes as the slice holds articles,
+or 8). Rebuilt slices wait on disk while windows are solved, are checked against
+the set's MD5s, and the articles they rebuild are kept in `usenet-repair/repairs`
+beside the NZB cache (at most 512 MiB, oldest first). Every session then reads
+them as if a provider had them, including after a restart; a session playing the
+release when its repair finishes drops its filled holes and reads the rebuilt
+articles. A release is queued again only after its last repair succeeded and new
+damage turned up, never after one failed. Each repair downloads at least the full
+size of the release. Progress is in the session diagnostics (`repair`) and
+`GET /repairs`; the readiness record lists `"par2Repair"` among its features.
+A repair holds its own provider lease and continues after its session closes, for
+as long as the engine runs; an engine that exits mid-repair discards what it had
+staged.
+
 ## Streaming and memory
 
 Automatic next-source fallback is Usenet-only and opt-in. It never wraps the
