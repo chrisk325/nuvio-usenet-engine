@@ -62,6 +62,9 @@ func (s *Session) diagnostics() map[string]any {
 		v["archiveSuffixExtents"] = len(layout.suffix)
 		layout.mu.RUnlock()
 	}
+	if st := s.repairs.state(s.repairKey); st != nil {
+		v["repair"] = st
+	}
 	if reports := s.providerReports(); len(reports) > 0 {
 		v["providers"] = reports
 	}

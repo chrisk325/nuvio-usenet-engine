@@ -129,6 +129,41 @@ The engine adapts AltMount's progressive shared-article model, NNTP pool, NZB
 planning, archive strategy and volume naming. See [NOTICE.md](NOTICE.md) for
 versions, licenses and the local pool corrections.
 
+**Rebuild from PAR2** (`config.par2Repair`, off by default) rebuilds articles
+every provider has lost from the PAR2 files posted with the release, as
+AIOStreams' engine does. When playback, or a failed open, finds an article
+missing everywhere and the release has PAR2 files, a repair is queued; repairs
+run one at a time in the background, on the pool's background lane, so a stream
+keeps its connections. A repair checks every data article (STAT), reads the PAR2
+index, takes recovery blocks for the slices lost, reads every file the set covers
+and solves for the lost slices in GF(2^16). Its rows use up to half the session's
+article memory; when that is too little it covers each slice in windows, reading
+the release more than once (at most as many passes as the slice holds articles,
+or 8). Rebuilt slices wait on disk while windows are solved, are checked against
+the set's MD5s, and the articles they rebuild are kept in `usenet-repair/repairs`
+beside the NZB cache (at most 512 MiB, oldest first). Every session then reads
+them as if a provider had them, including after a restart; a session playing the
+release when its repair finishes drops its filled holes and reads the rebuilt
+articles. A release is queued again only after its last repair succeeded and new
+damage turned up, never after one failed. Each repair downloads at least the full
+size of the release. Progress is in the session diagnostics (`repair`) and
+`GET /repairs`; the readiness record lists `"par2Repair"` among its features.
+A repair holds its own provider lease and continues after its session closes, for
+as long as the engine runs; an engine that exits mid-repair discards what it had
+staged.
+
+**Waiting for the repair** (`config.par2RepairWait`, with `par2Repair`): a read
+that reaches an article a repair will rebuild (its release has PAR2 files and
+its last repair did not fail) is not failed or filled. It answers HTTP 503 with
+`X-Usenet-Failure: repairing`, `X-Usenet-Repair: <key>` and `Retry-After`, and
+the session stays open; an open that finds such articles answers the same way.
+The open's answer names the key as `repair` when the release can be repaired.
+The app polls `GET /repairs/<key>` (`{"progress":{"stage","done","total"},
+"queued","finished","ok","error"}`, 404 when unknown) and reads, or opens, again
+once `finished` is true. After a repair that failed, reads fail or fill holes
+as they would without waiting. The engine never holds a read open for a repair:
+players time out long before one finishes.
+
 ## Streaming and memory
 
 Automatic next-source fallback is Usenet-only and opt-in. It never wraps the
@@ -205,10 +240,41 @@ into the caller's buffer, with exact byte count and all later offsets preserved;
 it does not allocate an additional article/video cache. Unprovable spans fail.
 NZBs with missing segment numbers continue to be rejected during parsing.
 
-Filling cannot restore missing audio/video or container structures. It can cause
-visible/audible glitches, and strict demuxers can still reject damaged container
-headers. This implements bounded byte substitution, not PAR2 reconstruction or
-Matroska Void rewriting. If filling exceeds either limit, normal terminal failure
+Filling never puts zeros where a player needs the container's structure before
+any frame: a Matroska file's header up to the end of its Tracks, an MP4's `ftyp`
+and `moov` (or, with `moov` last, everything after `mdat`), an AVI's headers up to
+its `movi` list. These are found from the file's first bytes as playback reads
+them; a miss there fails as a missing article. Until the head is read, or for
+other formats, only the file's first bytes are kept from zeros.
+
+In a Matroska file (`.mkv`, `.mka`, `.mk3d`, `.webm`), the zeros are then served
+rewritten as EBML a demuxer skips (`config.matroskaHoleFill`, on unless set to
+`false`; ported from AIOStreams' engine). Zeros inside a frame stay, except a
+block's first payload byte, which becomes its track number; from the first element
+boundary inside damage, Void elements cover each enclosing element to its end;
+damage that outlives its Cluster becomes one Void to the next valid Cluster, found
+at most 16 MiB ahead. The output is exactly as long as the file, so offsets and
+overlapping ranges agree, and a range starting where a Void was placed gets the
+same Void. What can't be rewritten (damage inside an element header or under an
+unknown-size element) is served as zeros, as before.
+
+An AVI (`.avi`) gets the same treatment with RIFF chunks: a chunk whose header is
+intact and whose bytes were damaged goes out as a `JUNK` chunk of the same size
+(only its id changes), and damage over chunk headers becomes one `JUNK` chunk to
+the next valid chunk or the end of its list, found at most 16 MiB ahead. Chunks up
+to 64 MiB are held whole before they go out; larger ones are served as they are.
+
+An MP4 (`.mp4`, `.m4v`, `.mov`) finds its frames through the tables in its `moov`,
+so there is nothing in `mdat` to mark as skippable. Once the file has damage, the
+engine reads those tables, and each H.264 or HEVC frame with damaged bytes goes out
+as filler NAL units of the same size, which decoders discard: the frame is
+missing rather than decoded from zeros. Audio frames and fragmented MP4s (whose
+frames no `moov` lists) are served with their zeros. All three rewrites are
+switched by `config.matroskaHoleFill`, named for the format it first covered;
+the AVI and MP4 ones are this engine's own, not AIOStreams'.
+
+Filling cannot restore missing audio or video: the damaged frames are lost, and
+playback can glitch there. PAR2 reconstruction is separate: see **Rebuild from PAR2**. If filling exceeds either limit, normal terminal failure
 and source fallback take over. Diagnostics include `filledArticles`,
 `streamFailure`, and a fixed failure category on failed startup range reads.
 

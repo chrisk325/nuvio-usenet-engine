@@ -438,3 +438,50 @@ func (l *poolLease) BodyStream(ctx context.Context, id string, w io.Writer, meta
 func (l *poolLease) BodyStreamPriority(ctx context.Context, id string, w io.Writer, meta ...func(nntppool.YEncMeta)) (*nntppool.ArticleBody, error) {
 	return l.body(ctx, id, w, true, meta...)
 }
+
+// bodyBackground reads a whole article on the background lane, for a PAR2
+// repair: served only by connections a stream leaves idle. Each provider is
+// tried in order, the article lost only when every one lacks it.
+func (l *poolLease) bodyBackground(ctx context.Context, id string) (*nntppool.ArticleBody, error) {
+	return l.background(ctx, id, func(c *nntppool.Client) (*nntppool.ArticleBody, error) {
+		return c.BodyBackground(ctx, id)
+	})
+}
+
+// statBackground checks an article exists, on the background lane.
+func (l *poolLease) statBackground(ctx context.Context, id string) error {
+	_, err := l.background(ctx, id, func(c *nntppool.Client) (*nntppool.ArticleBody, error) {
+		_, err := c.StatBackground(ctx, id)
+		return nil, err
+	})
+	return err
+}
+
+func (l *poolLease) background(ctx context.Context, id string, do func(*nntppool.Client) (*nntppool.ArticleBody, error)) (*nntppool.ArticleBody, error) {
+	var failures []error
+	allMissing, allAuth, allQuota := true, true, true
+	for index := range l.order() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		body, err := do(l.clients[index])
+		if err == nil {
+			return body, nil
+		}
+		allMissing = allMissing && (errors.Is(err, nntppool.ErrArticleNotFound) || errors.Is(err, nntppool.ErrCRCMismatch))
+		allAuth = allAuth && (errors.Is(err, nntppool.ErrAuthRejected) || errors.Is(err, nntppool.ErrAuthRequired))
+		allQuota = allQuota && errors.Is(err, nntppool.ErrQuotaExceeded)
+		failures = append(failures, err)
+	}
+	switch {
+	case len(failures) == 0:
+		return nil, nntppool.ErrArticleNotFound
+	case allMissing:
+		return nil, nntppool.ErrArticleNotFound
+	case allAuth:
+		return nil, errProviderAuthentication
+	case allQuota:
+		return nil, errProviderQuota
+	}
+	return nil, errors.Join(failures...)
+}

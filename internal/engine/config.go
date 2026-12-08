@@ -30,6 +30,23 @@ type Config struct {
 	HoleFilling           bool   `json:"holeFilling"`
 	MaxMissingArticles    int    `json:"maxMissingArticles"`
 	MaxConsecutiveMissing int    `json:"maxConsecutiveMissing"`
+	// Par2Repair rebuilds articles the providers have lost from the PAR2 files
+	// posted with the release, in the background, once playback finds some
+	// missing; rebuilt articles are kept on disk and read as if a provider had
+	// them. Each repair downloads at least the release's full size.
+	Par2Repair bool `json:"par2Repair,omitempty"`
+	// Par2RepairWait, with Par2Repair, has a read that finds articles a repair
+	// can rebuild answer "repairing" (HTTP 503, X-Usenet-Failure: repairing,
+	// X-Usenet-Repair: the repair's key) instead of failing the session or
+	// filling the hole: the app waits for GET /repairs/{key} to finish and reads
+	// again. A repair that fails leaves reads to fail or fill as before.
+	Par2RepairWait bool `json:"par2RepairWait,omitempty"`
+	// MatroskaHoleFill rewrites the bytes hole filling gives a video file into
+	// something its player skips, rather than zeros it may fail on: EBML Void
+	// elements in Matroska, JUNK chunks in AVI, filler NAL units in place of an
+	// MP4's damaged H.264 or HEVC frames. On unless set to false; it only matters
+	// with HoleFilling. (Named for the format it first covered.)
+	MatroskaHoleFill *bool `json:"matroskaHoleFill,omitempty"`
 	// NZBProxy, when set, carries the NZB download (http, https, socks5 or socks5h URL,
 	// credentials allowed), so the indexer sees the proxy's address. NNTP stays direct.
 	NZBProxy string `json:"nzbProxy,omitempty"`

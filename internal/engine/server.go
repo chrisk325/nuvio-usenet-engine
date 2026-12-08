@@ -13,11 +13,15 @@ import (
 	"math"
 	"net/http"
 	"path"
+	"path/filepath"
 	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/javi11/nntppool/v4"
 )
 
 type OpenRequest struct {
@@ -44,6 +48,23 @@ type Session struct {
 	warmup    *startupWarmup
 	trace     *startupTrace
 	failure   streamFailure
+	// The release's identity among repairs, and what repairing it takes.
+	repairs   *repairManager
+	repairKey string
+	repair    atomic.Pointer[sessionRepair]
+	// rewrite is how what the selected file lost to zeros is rewritten for its
+	// player: as Matroska Voids, AVI JUNK chunks or MP4 filler frames.
+	rewrite holeRewrite
+}
+
+// sessionRepair is what queueing a session's release for repair takes.
+type sessionRepair struct {
+	mu           sync.Mutex
+	files        []*File
+	providers    []nntppool.Provider
+	priorities   []int
+	allowPrivate bool
+	room         int64
 }
 
 func (s *Session) Close() { s.cancel(); s.warmup.Close(); s.store.Close(); s.pool.Close() }
@@ -68,6 +89,7 @@ type Server struct {
 	opening       bool
 	nzbCache      *nzbCache
 	pools         providerPools
+	repairs       *repairManager
 	// Tests replace these; production returns idle memory with debug.FreeOSMemory.
 	idleMemoryDelay time.Duration
 	freeOSMemory    func()
@@ -80,7 +102,91 @@ func NewServer(ctx context.Context, token string, roots *x509.CertPool, client *
 
 // Configure once before serving. The directory comes from the Android bootstrap,
 // never from an addon URL or HTTP request.
-func (s *Server) SetNZBCacheDir(dir string) { s.nzbCache = newNZBCache(dir) }
+func (s *Server) SetNZBCacheDir(dir string) {
+	s.nzbCache = newNZBCache(dir)
+	// Repairs keep rebuilt articles beside the NZB cache, not in it: turning
+	// that cache off clears its folder.
+	s.setRepairDir(filepath.Join(filepath.Dir(dir), "usenet-repair"))
+}
+
+func (s *Server) setRepairDir(dir string) {
+	m := newRepairManager(s.ctx, &s.pools, dir)
+	m.repaired = s.repaired
+	s.repairs = m
+}
+
+// repaired lets the sessions playing a release read what a repair rebuilt.
+func (s *Server) repaired(key string, ids []string) {
+	rebuilt := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		rebuilt[id] = true
+	}
+	s.mu.Lock()
+	var sessions []*Session
+	for _, v := range s.sessions {
+		if v.repairKey == key {
+			sessions = append(sessions, v)
+		}
+	}
+	s.mu.Unlock()
+	for _, v := range sessions {
+		v.store.forgetMissing(rebuilt)
+		v.store.holes.forget(func(f *File, i int) bool {
+			f.mu.RLock()
+			defer f.mu.RUnlock()
+			return i < len(f.segments) && rebuilt[f.segments[i].id]
+		})
+		v.content.damageState().reset()
+		v.failure.clearMissing()
+	}
+}
+
+// awaitRepair queues the session's release for repair, if it needs one, and
+// returns the repair's key while it is waiting or running; "" when no repair
+// will rebuild what the session lacks, as when the release's last one failed.
+func (s *Server) awaitRepair(v *Session) string {
+	r := v.repair.Load()
+	if r == nil {
+		return ""
+	}
+	if st := s.repairs.state(v.repairKey); st != nil && !st.Finished {
+		return v.repairKey
+	}
+	if !s.repairs.wants(v.repairKey) {
+		return ""
+	}
+	r.mu.Lock()
+	missing := v.store.missingIDs()
+	if len(missing) > 0 && s.repairs.wants(v.repairKey) {
+		if rel, err := snapshotRelease(r.files, missing); err == nil {
+			s.repairs.enqueue(&repairTask{key: v.repairKey, rel: rel, providers: r.providers, priorities: r.priorities, allowPrivate: r.allowPrivate, room: r.room})
+		}
+	}
+	r.mu.Unlock()
+	if st := s.repairs.state(v.repairKey); st != nil && !st.Finished {
+		return v.repairKey
+	}
+	return ""
+}
+
+// queueRepair queues the session's release for a PAR2 repair when it has
+// articles missing everywhere and may be repaired.
+func (s *Server) queueRepair(v *Session) {
+	r := v.repair.Load()
+	if r == nil || !s.repairs.wants(v.repairKey) || !r.mu.TryLock() {
+		return
+	}
+	defer r.mu.Unlock()
+	missing := v.store.missingIDs()
+	if len(missing) == 0 || !s.repairs.wants(v.repairKey) {
+		return
+	}
+	rel, err := snapshotRelease(r.files, missing)
+	if err != nil {
+		return
+	}
+	s.repairs.enqueue(&repairTask{key: v.repairKey, rel: rel, providers: r.providers, priorities: r.priorities, allowPrivate: r.allowPrivate, room: r.room})
+}
 func RandomToken() string {
 	var b [24]byte
 	if _, e := rand.Read(b[:]); e != nil {
@@ -135,6 +241,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"protocol":1,"ready":true}`)
 	case r.URL.Path == "/sessions" && r.Method == http.MethodPost:
 		s.open(w, r)
+	case r.URL.Path == "/repairs" && r.Method == http.MethodGet:
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"repairs": s.repairs.all(), "kept": s.repairs.keptCount()})
+	case strings.HasPrefix(r.URL.Path, "/repairs/") && r.Method == http.MethodGet:
+		st := s.repairs.state(strings.TrimPrefix(r.URL.Path, "/repairs/"))
+		if st == nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(st)
 	case strings.HasPrefix(r.URL.Path, "/sessions/") && strings.HasSuffix(r.URL.Path, "/diagnostics") && r.Method == http.MethodGet:
 		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/sessions/"), "/diagnostics")
 		s.mu.Lock()
@@ -238,10 +355,20 @@ func (s *Server) open(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	t = t.FitConnections(req.Config, preferredConnections(providers, priorities), articleMemoryCap())
-	store := NewStore(ctx, pool, t.CacheBytes)
+	var client bodyClient = pool
+	if s.repairs != nil && s.repairs.local != nil {
+		client = repairedClient{bodyClient: pool, local: s.repairs.local} // Rebuilt articles first.
+	}
+	store := NewStore(ctx, client, t.CacheBytes)
 	store.holes = newHolePolicy(req.Config)
 	pool.trace = trace
-	v := &Session{store: store, pool: pool, ctx: ctx, cancel: cancel, ahead: t.ReadAhead, trace: trace}
+	v := &Session{store: store, pool: pool, ctx: ctx, cancel: cancel, ahead: t.ReadAhead, trace: trace, repairs: s.repairs}
+	if req.Config.Par2Repair && s.repairs != nil {
+		store.onMissing = func(string) { s.queueRepair(v) }
+		if req.Config.Par2RepairWait {
+			store.repairing = func(string) string { return s.awaitRepair(v) }
+		}
+	}
 	trace.mark("pool_created")
 	success := false
 	defer func() {
@@ -254,21 +381,35 @@ func (s *Server) open(w http.ResponseWriter, r *http.Request) {
 	if req.Config.CacheNZB {
 		cache = s.nzbCache
 	}
-	client := s.client
+	httpClient := s.client
 	if req.Config.AllowPrivateNetwork {
-		client = s.privateClient
+		httpClient = s.privateClient
 	}
 	if proxy != nil {
-		client = s.proxied.get(s.base, proxy, req.Config.AllowPrivateNetwork)
+		httpClient = s.proxied.get(s.base, proxy, req.Config.AllowPrivateNetwork)
 	}
-	files, err := fetchNZB(withDNSPreference(ctx, req.Config.DNSOverHTTPS), client, req.NZBURL, req.Headers, store, req.Config.FastNZBFetch, cache, s.nzbCache, req.CacheScope, req.LegacyCacheScope, trace)
+	files, err := fetchNZB(withDNSPreference(ctx, req.Config.DNSOverHTTPS), httpClient, req.NZBURL, req.Headers, store, req.Config.FastNZBFetch, cache, s.nzbCache, req.CacheScope, req.LegacyCacheScope, trace)
 	trace.mark("nzb_loaded")
+	if err == nil {
+		v.repairKey = releaseKey(files)
+		if req.Config.Par2Repair && releaseHasPar2(files) {
+			v.repair.Store(&sessionRepair{files: files, providers: providers, priorities: priorities,
+				allowPrivate: req.Config.AllowPrivateNetwork, room: t.CacheBytes / 2})
+		}
+	}
 	if err == nil {
 		trace.mark("selection_started")
 		v.content, err = Select(ctx, files, req.Selection)
 	}
 	if err == nil {
 		err = checkBlankContent(ctx, v.content)
+	}
+	if err == nil {
+		c := v.content
+		if req.Config.HoleFilling && (req.Config.MatroskaHoleFill == nil || *req.Config.MatroskaHoleFill) &&
+			c.aes == nil && c.nested == nil {
+			v.rewrite = holeRewriteFor(c.Name)
+		}
 	}
 	trace.mark("content_selected")
 	if err != nil {
@@ -294,6 +435,20 @@ func (s *Server) open(w http.ResponseWriter, r *http.Request) {
 		if w.Header().Get("X-Usenet-Failure") == "" {
 			if kind := permanentStreamFailure(err); kind != "" {
 				w.Header().Set("X-Usenet-Failure", kind)
+			}
+		}
+		// Articles missing everywhere may be rebuilt for the next try; the
+		// release is copied before this session closes.
+		s.queueRepair(v)
+		// The app may wait for that repair and open again.
+		if req.Config.Par2RepairWait && (errors.Is(err, errRepairing) || permanentStreamFailure(err) == "missing-article") {
+			key := repairingKey(err)
+			if key == "" {
+				key = s.awaitRepair(v)
+			}
+			if key != "" {
+				streamRepairing(w, key)
+				return
 			}
 		}
 		// This open never becomes a session that the app closes, so its providers'
@@ -324,7 +479,11 @@ func (s *Server) open(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	trace.mark("session_ready")
-	err = json.NewEncoder(w).Encode(map[string]any{"id": id, "path": "/stream/" + id + "/" + streamPath(v.content.Name), "filename": v.content.Name, "size": v.content.Size, "subtitles": subtitleManifest(id, v.subtitles), "startup": trace.snapshot()})
+	answer := map[string]any{"id": id, "path": "/stream/" + id + "/" + streamPath(v.content.Name), "filename": v.content.Name, "size": v.content.Size, "subtitles": subtitleManifest(id, v.subtitles), "startup": trace.snapshot()}
+	if v.repair.Load() != nil {
+		answer["repair"] = v.repairKey // What GET /repairs/{key} reports on, should reads wait for it.
+	}
+	err = json.NewEncoder(w).Encode(answer)
 	if err != nil {
 		s.mu.Lock()
 		delete(s.sessions, id)
@@ -408,7 +567,37 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	reader.warmup = session.warmup
 	reader.end = boundedRangeEnd(r)
 	defer reader.Close()
-	serveMedia(w, r, session.content.Name, session.trace.reader(reader), &session.failure)
+	var served io.ReadSeeker = session.trace.reader(reader)
+	served = session.rewriteReader(served)
+	serveMedia(w, r, session.content.Name, served, &session.failure)
+}
+
+// rewriteReader serves the session's file through its hole rewriter, if any.
+func (v *Session) rewriteReader(src io.ReadSeeker) io.ReadSeeker {
+	c := v.content
+	damage, size := c.damageState(), c.Size
+	switch v.rewrite {
+	case rewriteMatroska:
+		return newVoidReader(src, damage, size)
+	case rewriteAVI:
+		return newRewriteReader(src, damage, size, func(start int64) holeRewriter {
+			return newRiffFill(start, size, damage.aviMovi(), &damage.plan)
+		})
+	case rewriteMP4:
+		index := func() *mp4Index {
+			return damage.mp4Samples(func() (*mp4Index, error) {
+				// Its own reader: the moov is never filled with zeros, and a probe never fills.
+				r := c.Reader(v.ctx, 0)
+				r.probe = true
+				defer r.Close()
+				return loadMP4Index(r, size)
+			})
+		}
+		return newRewriteReader(src, damage, size, func(start int64) holeRewriter {
+			return newMP4Fill(start, index)
+		})
+	}
+	return src
 }
 
 // boundedRangeEnd is the exclusive end of a single bounded Range request
@@ -442,6 +631,10 @@ func serveMedia(w http.ResponseWriter, r *http.Request, name string, reader io.R
 	tracked := &failureReader{ReadSeeker: reader, failure: failure, response: response}
 	http.ServeContent(response, r, name, time.Time{}, tracked)
 	if !response.committed && tracked.lastError() != nil {
+		if key := repairingKey(tracked.lastError()); key != "" {
+			streamRepairing(w, key)
+			return
+		}
 		if kind := failure.get(); kind != "" {
 			streamHTTPError(w, kind, http.StatusGone)
 		} else {

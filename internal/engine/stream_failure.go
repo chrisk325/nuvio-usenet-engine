@@ -17,6 +17,8 @@ func permanentStreamFailure(err error) string {
 	switch {
 	case errors.Is(err, nntppool.ErrArticleNotFound):
 		return "missing-article"
+	case errors.Is(err, errHoleCritical):
+		return "missing-article"
 	case errors.Is(err, errHoleLimit):
 		return "hole-limit"
 	case errors.Is(err, errInvalidArticle), errors.Is(err, nntppool.ErrCRCMismatch), errors.Is(err, nntppool.ErrInvalidYEnc),
@@ -34,12 +36,47 @@ func permanentStreamFailure(err error) string {
 	}
 }
 
+// errRepairing is a read of articles a PAR2 repair is rebuilding: not a
+// failure of the session, which reads them once the repair is done.
+var errRepairing = errors.New("Usenet articles are being rebuilt from PAR2")
+
+type repairingError struct{ key string }
+
+func (e *repairingError) Error() string        { return errRepairing.Error() }
+func (e *repairingError) Is(target error) bool { return target == errRepairing }
+
+// repairingKey is the key of the repair err waits for, or "".
+func repairingKey(err error) string {
+	var r *repairingError
+	if errors.As(err, &r) {
+		return r.key
+	}
+	return ""
+}
+
+// streamRepairing answers a read that waits for a repair.
+func streamRepairing(w http.ResponseWriter, key string) {
+	w.Header().Set("X-Usenet-Repair", key)
+	w.Header().Set("Retry-After", "5")
+	streamHTTPError(w, "repairing", http.StatusServiceUnavailable)
+}
+
 type streamFailure struct {
 	mu   sync.Mutex
 	kind string
 }
 
 func (f *streamFailure) get() string { f.mu.Lock(); defer f.mu.Unlock(); return f.kind }
+
+// clearMissing forgets a failure that missing articles caused, once a repair
+// rebuilt them.
+func (f *streamFailure) clearMissing() {
+	f.mu.Lock()
+	if f.kind == "missing-article" || f.kind == "hole-limit" {
+		f.kind = ""
+	}
+	f.mu.Unlock()
+}
 func (f *streamFailure) record(err error) {
 	kind := permanentStreamFailure(err)
 	if kind == "" {

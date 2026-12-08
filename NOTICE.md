@@ -18,6 +18,29 @@ Dependencies and adaptations:
 | dlclark/regexp2 | v2.7.2, MIT | ECMAScript addon file selectors, with bounded matching time, backtracking stack and retained filename buffers. |
 | javi11/sevenzip | ca961b7f1239 (fork of bodgit/sevenzip), BSD | 7z directory parsing only, including LZMA-compressed and AES-encrypted headers. Entry payloads are mapped and AES-decrypted by the engine, never extracted through the library. Linked dependencies: andybalholm/brotli (MIT), bodgit/plumbing and bodgit/windows (BSD), hashicorp/golang-lru (MPL-2.0), klauspost/compress (BSD), pierrec/lz4 (BSD), spf13/afero (Apache-2.0), ulikunitz/xz (BSD), go4.org (Apache-2.0). |
 
+PAR2 repair (`internal/engine/gf16.go`, `par2_set.go`, `par2_repair.go`,
+`repair.go`, `repair_manager.go`) is a Go port of the PAR2 repair in
+[AIOStreams' engine](https://github.com/AIOStreams/engine), commit
+`f0906efd3a542dd7721d9e69c2d1d72e20f0c27b` (crates `gf16`, `usenet/src/par2`,
+`usenet-engine/src/repair` and `engine/src/serve/usenet/repairs.rs`), licensed
+under the GNU Affero General Public License version 3. Those files remain under
+the AGPL-3.0; GPL-3.0 section 13 permits combining them with this GPL-3.0
+engine, and the combination carries the AGPL's terms for those parts. Local
+changes: a portable table kernel replaces the SIMD kernels; holes whose place in
+their file isn't known yet are planned for from their posted size and placed by
+the first pass, which runs again if one turns out to lie in a slice it already
+folded; rebuilt articles are kept in their own folder beside the NZB cache and
+served through the session's article client.
+
+Matroska hole rewriting and container protection (`internal/engine/ebml_fill.go`,
+`container_damage.go`) are a Go port of `usenet/src/ebml`, `usenet/src/container.rs`
+and the critical-range rule of `usenet/src/holes.rs` from the same commit, under
+the same terms. Local changes: held bytes are kept as copies rather than counted
+zeros; the damage limits stay this engine's own (the user's article counts) in
+place of AIOStreams' fixed byte and share limits; a file whose head is unread or
+of an unknown format keeps only its first bytes, as well as its first article,
+from zeros.
+
 AltMount's stored archive fixtures and NNTP test server are included under its
 MIT license. `third_party` retains upstream source notices. `licenses` is an APK
 assets source directory; Android packages these notices with the engine.

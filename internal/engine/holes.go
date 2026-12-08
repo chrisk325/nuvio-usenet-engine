@@ -208,3 +208,28 @@ func fillHole(p []byte, off int64, span holeSpan) (int, error) {
 	clear(p[:n])
 	return int(n), nil
 }
+
+// forget drops the filled spans holding a rebuilt article, so reads find the
+// article itself.
+func (p *holePolicy) forget(rebuilt func(f *File, i int) bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for f, spans := range p.spans {
+		kept := spans[:0]
+		for _, span := range spans {
+			hit := false
+			for i := span.first; i <= span.last && !hit; i++ {
+				hit = rebuilt(f, i)
+			}
+			if hit {
+				p.count -= span.last - span.first + 1
+			} else {
+				kept = append(kept, span)
+			}
+		}
+		p.spans[f] = kept
+	}
+}
