@@ -886,6 +886,12 @@ func (r *FileReader) ReadAt(p []byte, off int64) (int, error) {
 		m, err := a.metadata(r.ctx)
 		if err != nil {
 			if errors.Is(err, nntppool.ErrArticleNotFound) {
+				// A repair that will rebuild it is waited for, rather than the hole filled.
+				if repairing := r.f.store.repairing; repairing != nil {
+					if key := repairing(r.f.segments[i].id); key != "" {
+						return 0, &repairingError{key: key}
+					}
+				}
 				span, holeErr := r.missingSpanAt(i, off)
 				if holeErr != nil {
 					return 0, holeErr

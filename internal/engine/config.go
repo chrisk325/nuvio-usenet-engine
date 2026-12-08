@@ -35,6 +35,12 @@ type Config struct {
 	// missing; rebuilt articles are kept on disk and read as if a provider had
 	// them. Each repair downloads at least the release's full size.
 	Par2Repair bool `json:"par2Repair,omitempty"`
+	// Par2RepairWait, with Par2Repair, has a read that finds articles a repair
+	// can rebuild answer "repairing" (HTTP 503, X-Usenet-Failure: repairing,
+	// X-Usenet-Repair: the repair's key) instead of failing the session or
+	// filling the hole: the app waits for GET /repairs/{key} to finish and reads
+	// again. A repair that fails leaves reads to fail or fill as before.
+	Par2RepairWait bool `json:"par2RepairWait,omitempty"`
 	// MatroskaHoleFill rewrites the bytes hole filling gives a Matroska file as
 	// EBML Void elements a demuxer skips, rather than zeros it may fail on. On
 	// unless set to false; it only matters with HoleFilling.

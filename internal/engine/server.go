@@ -140,6 +140,34 @@ func (s *Server) repaired(key string, ids []string) {
 	}
 }
 
+// awaitRepair queues the session's release for repair, if it needs one, and
+// returns the repair's key while it is waiting or running; "" when no repair
+// will rebuild what the session lacks, as when the release's last one failed.
+func (s *Server) awaitRepair(v *Session) string {
+	r := v.repair.Load()
+	if r == nil {
+		return ""
+	}
+	if st := s.repairs.state(v.repairKey); st != nil && !st.Finished {
+		return v.repairKey
+	}
+	if !s.repairs.wants(v.repairKey) {
+		return ""
+	}
+	r.mu.Lock()
+	missing := v.store.missingIDs()
+	if len(missing) > 0 && s.repairs.wants(v.repairKey) {
+		if rel, err := snapshotRelease(r.files, missing); err == nil {
+			s.repairs.enqueue(&repairTask{key: v.repairKey, rel: rel, providers: r.providers, priorities: r.priorities, allowPrivate: r.allowPrivate, room: r.room})
+		}
+	}
+	r.mu.Unlock()
+	if st := s.repairs.state(v.repairKey); st != nil && !st.Finished {
+		return v.repairKey
+	}
+	return ""
+}
+
 // queueRepair queues the session's release for a PAR2 repair when it has
 // articles missing everywhere and may be repaired.
 func (s *Server) queueRepair(v *Session) {
@@ -215,6 +243,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/repairs" && r.Method == http.MethodGet:
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{"repairs": s.repairs.all(), "kept": s.repairs.keptCount()})
+	case strings.HasPrefix(r.URL.Path, "/repairs/") && r.Method == http.MethodGet:
+		st := s.repairs.state(strings.TrimPrefix(r.URL.Path, "/repairs/"))
+		if st == nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(st)
 	case strings.HasPrefix(r.URL.Path, "/sessions/") && strings.HasSuffix(r.URL.Path, "/diagnostics") && r.Method == http.MethodGet:
 		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/sessions/"), "/diagnostics")
 		s.mu.Lock()
@@ -328,6 +364,9 @@ func (s *Server) open(w http.ResponseWriter, r *http.Request) {
 	v := &Session{store: store, pool: pool, ctx: ctx, cancel: cancel, ahead: t.ReadAhead, trace: trace, repairs: s.repairs}
 	if req.Config.Par2Repair && s.repairs != nil {
 		store.onMissing = func(string) { s.queueRepair(v) }
+		if req.Config.Par2RepairWait {
+			store.repairing = func(string) string { return s.awaitRepair(v) }
+		}
 	}
 	trace.mark("pool_created")
 	success := false
@@ -398,6 +437,17 @@ func (s *Server) open(w http.ResponseWriter, r *http.Request) {
 		// Articles missing everywhere may be rebuilt for the next try; the
 		// release is copied before this session closes.
 		s.queueRepair(v)
+		// The app may wait for that repair and open again.
+		if req.Config.Par2RepairWait && (errors.Is(err, errRepairing) || permanentStreamFailure(err) == "missing-article") {
+			key := repairingKey(err)
+			if key == "" {
+				key = s.awaitRepair(v)
+			}
+			if key != "" {
+				streamRepairing(w, key)
+				return
+			}
+		}
 		// This open never becomes a session that the app closes, so its providers'
 		// counts, such as the articles they lacked, come with the failure.
 		if reports := pool.providerReports(); len(reports) > 0 {
@@ -426,7 +476,11 @@ func (s *Server) open(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	trace.mark("session_ready")
-	err = json.NewEncoder(w).Encode(map[string]any{"id": id, "path": "/stream/" + id + "/" + streamPath(v.content.Name), "filename": v.content.Name, "size": v.content.Size, "subtitles": subtitleManifest(id, v.subtitles), "startup": trace.snapshot()})
+	answer := map[string]any{"id": id, "path": "/stream/" + id + "/" + streamPath(v.content.Name), "filename": v.content.Name, "size": v.content.Size, "subtitles": subtitleManifest(id, v.subtitles), "startup": trace.snapshot()}
+	if v.repair.Load() != nil {
+		answer["repair"] = v.repairKey // What GET /repairs/{key} reports on, should reads wait for it.
+	}
+	err = json.NewEncoder(w).Encode(answer)
 	if err != nil {
 		s.mu.Lock()
 		delete(s.sessions, id)
@@ -548,6 +602,10 @@ func serveMedia(w http.ResponseWriter, r *http.Request, name string, reader io.R
 	tracked := &failureReader{ReadSeeker: reader, failure: failure, response: response}
 	http.ServeContent(response, r, name, time.Time{}, tracked)
 	if !response.committed && tracked.lastError() != nil {
+		if key := repairingKey(tracked.lastError()); key != "" {
+			streamRepairing(w, key)
+			return
+		}
 		if kind := failure.get(); kind != "" {
 			streamHTTPError(w, kind, http.StatusGone)
 		} else {

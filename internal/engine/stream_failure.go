@@ -36,6 +36,31 @@ func permanentStreamFailure(err error) string {
 	}
 }
 
+// errRepairing is a read of articles a PAR2 repair is rebuilding: not a
+// failure of the session, which reads them once the repair is done.
+var errRepairing = errors.New("Usenet articles are being rebuilt from PAR2")
+
+type repairingError struct{ key string }
+
+func (e *repairingError) Error() string        { return errRepairing.Error() }
+func (e *repairingError) Is(target error) bool { return target == errRepairing }
+
+// repairingKey is the key of the repair err waits for, or "".
+func repairingKey(err error) string {
+	var r *repairingError
+	if errors.As(err, &r) {
+		return r.key
+	}
+	return ""
+}
+
+// streamRepairing answers a read that waits for a repair.
+func streamRepairing(w http.ResponseWriter, key string) {
+	w.Header().Set("X-Usenet-Repair", key)
+	w.Header().Set("Retry-After", "5")
+	streamHTTPError(w, "repairing", http.StatusServiceUnavailable)
+}
+
 type streamFailure struct {
 	mu   sync.Mutex
 	kind string

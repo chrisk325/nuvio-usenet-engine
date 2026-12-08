@@ -152,6 +152,18 @@ A repair holds its own provider lease and continues after its session closes, fo
 as long as the engine runs; an engine that exits mid-repair discards what it had
 staged.
 
+**Waiting for the repair** (`config.par2RepairWait`, with `par2Repair`): a read
+that reaches an article a repair will rebuild (its release has PAR2 files and
+its last repair did not fail) is not failed or filled. It answers HTTP 503 with
+`X-Usenet-Failure: repairing`, `X-Usenet-Repair: <key>` and `Retry-After`, and
+the session stays open; an open that finds such articles answers the same way.
+The open's answer names the key as `repair` when the release can be repaired.
+The app polls `GET /repairs/<key>` (`{"progress":{"stage","done","total"},
+"queued","finished","ok","error"}`, 404 when unknown) and reads, or opens, again
+once `finished` is true. After a repair that failed, reads fail or fill holes
+as they would without waiting. The engine never holds a read open for a repair:
+players time out long before one finishes.
+
 ## Streaming and memory
 
 Automatic next-source fallback is Usenet-only and opt-in. It never wraps the

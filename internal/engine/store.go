@@ -74,6 +74,9 @@ type Store struct {
 	nzb                    *nzbSnapshot // Metadata descriptor, owned by this session.
 	// onMissing, when set, hears of each article found missing everywhere.
 	onMissing func(id string)
+	// repairing, when set, is asked of each article found missing everywhere: the
+	// key of the PAR2 repair that will rebuild it, or "" when none will.
+	repairing func(id string) string
 }
 
 type storeStats struct {
