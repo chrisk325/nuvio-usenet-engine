@@ -279,7 +279,7 @@ func parseNZB(r io.Reader, store *Store, spill nzbSpill) ([]*File, bool, error) 
 			}
 			if !root {
 				if start.Name.Local != "nzb" {
-					return nil, spilled, errors.New("invalid NZB root")
+					return nil, spilled, notAnNZB(start)
 				}
 				root = true
 				continue
