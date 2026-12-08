@@ -100,10 +100,21 @@ func TestNZBRedirectStripsSecretsAcrossOrigins(t *testing.T) {
 
 func TestNZBRedirectPolicy(t *testing.T) {
 	request := func(raw string) *http.Request { r, _ := http.NewRequest("GET", raw, nil); return r }
-	for _, raw := range []string{"http://example.com/nzb", "file:///tmp/nzb", "https://user:pass@example.com/nzb"} {
+	for _, raw := range []string{"file:///tmp/nzb", "https://user:pass@example.com/nzb"} {
 		if nzbRedirect(request(raw), []*http.Request{request("https://example.com/start")}) == nil {
 			t.Errorf("allowed %s", raw)
 		}
+	}
+	// Self-hosted addons behind a reverse proxy often redirect to http://. The
+	// hop is followed, but the addon's headers are not sent over it.
+	down := request("http://example.com/nzb")
+	down.Header.Set("X-Api-Key", "secret")
+	down.Header.Set("User-Agent", "Nuvio/test")
+	if err := nzbRedirect(down, []*http.Request{request("https://example.com/start")}); err != nil {
+		t.Fatalf("HTTPS to HTTP redirect refused: %v", err)
+	}
+	if down.Header.Get("X-Api-Key") != "" || down.Header.Get("User-Agent") != "Nuvio/test" {
+		t.Fatalf("headers over the HTTP hop = %v", down.Header)
 	}
 	r := request("https://example.com/return")
 	r.Header.Set("X-Api-Key", "secret")
