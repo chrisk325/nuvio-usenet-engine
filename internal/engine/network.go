@@ -142,7 +142,7 @@ func nzbHTTPClient(base *http.Client, allowPrivate bool) *http.Client {
 	}
 	t := transport.Clone()
 	t.Proxy = nil // A proxy could resolve/dial an unchecked private target.
-	t.DialContext = guardedDial(allowPrivate)
+	t.DialContext = nzbDial(allowPrivate, newNZBResolver(t.TLSClientConfig), guardedDial(allowPrivate))
 	t.DialTLSContext = nil
 	t.DialTLS = nil
 	client.Transport = t

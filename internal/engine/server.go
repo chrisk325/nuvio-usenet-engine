@@ -261,7 +261,7 @@ func (s *Server) open(w http.ResponseWriter, r *http.Request) {
 	if proxy != nil {
 		client = s.proxied.get(s.base, proxy, req.Config.AllowPrivateNetwork)
 	}
-	files, err := fetchNZB(ctx, client, req.NZBURL, req.Headers, store, req.Config.FastNZBFetch, cache, s.nzbCache, req.CacheScope, req.LegacyCacheScope, trace)
+	files, err := fetchNZB(withDNSPreference(ctx, req.Config.DNSOverHTTPS), client, req.NZBURL, req.Headers, store, req.Config.FastNZBFetch, cache, s.nzbCache, req.CacheScope, req.LegacyCacheScope, trace)
 	trace.mark("nzb_loaded")
 	if err == nil {
 		trace.mark("selection_started")
