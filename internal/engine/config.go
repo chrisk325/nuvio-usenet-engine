@@ -41,9 +41,11 @@ type Config struct {
 	// filling the hole: the app waits for GET /repairs/{key} to finish and reads
 	// again. A repair that fails leaves reads to fail or fill as before.
 	Par2RepairWait bool `json:"par2RepairWait,omitempty"`
-	// MatroskaHoleFill rewrites the bytes hole filling gives a Matroska file as
-	// EBML Void elements a demuxer skips, rather than zeros it may fail on. On
-	// unless set to false; it only matters with HoleFilling.
+	// MatroskaHoleFill rewrites the bytes hole filling gives a video file into
+	// something its player skips, rather than zeros it may fail on: EBML Void
+	// elements in Matroska, JUNK chunks in AVI, filler NAL units in place of an
+	// MP4's damaged H.264 or HEVC frames. On unless set to false; it only matters
+	// with HoleFilling. (Named for the format it first covered.)
 	MatroskaHoleFill *bool `json:"matroskaHoleFill,omitempty"`
 	// NZBProxy, when set, carries the NZB download (http, https, socks5 or socks5h URL,
 	// credentials allowed), so the indexer sees the proxy's address. NNTP stays direct.

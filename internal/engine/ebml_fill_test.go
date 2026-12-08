@@ -295,7 +295,7 @@ func TestServerRewritesMatroskaHoles(t *testing.T) {
 	lost := 5
 	cfg := Config{HoleFilling: true, MaxMissingArticles: 2, MaxConsecutiveMissing: 1}
 	sess, _, srv, want := brokenStreamWithPayload(t, l.data, sizes, []int{lost}, cfg)
-	sess.voids = true
+	sess.rewrite = rewriteMatroska
 	from, to := lost*article, (lost+1)*article
 	zeroed := append([]byte(nil), want...)
 	clear(zeroed[from:to])
@@ -337,7 +337,7 @@ func TestServerRefusesZerosInTracks(t *testing.T) {
 	}
 	cfg := Config{HoleFilling: true, MaxMissingArticles: 5, MaxConsecutiveMissing: 2}
 	sess, _, srv, _ := brokenStreamWithPayload(t, l.data, sizes, []int{1}, cfg)
-	sess.voids = true
+	sess.rewrite = rewriteMatroska
 	resp, _, err := requestRange(t, srv, "bytes=0-")
 	if err == nil && resp.StatusCode == http.StatusPartialContent {
 		t.Fatal("a file missing part of its Tracks played")

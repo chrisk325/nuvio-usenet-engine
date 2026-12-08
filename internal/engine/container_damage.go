@@ -153,7 +153,9 @@ type contentDamage struct {
 	critical [][2]int64
 	known    bool
 	decided  bool
-	plan     voidPlan // Matroska Voids placed over the damage.
+	plan     voidPlan // Matroska Voids, or AVI JUNK chunks, placed over the damage.
+	mp4Once  sync.Once
+	mp4      *mp4Index // An MP4's video samples, read from its moov once there is damage.
 }
 
 func (d *contentDamage) learnHead(pos int64, p []byte) {
@@ -209,6 +211,13 @@ func (d *contentDamage) pad(begin, end int64) {
 	d.bytes += max(added, 0)
 }
 
+// aviMovi is where the first movi list's chunks lie, once the head shows it.
+func (d *contentDamage) aviMovi() [2]int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return aviMovi(d.head)
+}
+
 func (d *contentDamage) holes() [][2]int64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -233,13 +242,57 @@ func isMatroskaName(name string) bool {
 	return false
 }
 
-// voidReader serves a Matroska file through the Void rewriter: its zero-filled
-// bytes go out as EBML a demuxer skips. Every request has its own.
+// holeRewrite is how a file's zero-filled bytes are rewritten as it is served.
+type holeRewrite int
+
+const (
+	rewriteNone holeRewrite = iota
+	rewriteMatroska
+	rewriteAVI
+	rewriteMP4
+)
+
+// holeRewriteFor is the rewrite a file of this name gets, by its extension.
+func holeRewriteFor(name string) holeRewrite {
+	n := strings.ToLower(name)
+	switch {
+	case isMatroskaName(n):
+		return rewriteMatroska
+	case strings.HasSuffix(n, ".avi"):
+		return rewriteAVI
+	case strings.HasSuffix(n, ".mp4") || strings.HasSuffix(n, ".m4v") || strings.HasSuffix(n, ".mov"):
+		return rewriteMP4
+	}
+	return rewriteNone
+}
+
+// holeRewriter rewrites one request's bytes: fed the file's bytes in order from
+// where the request starts, with the file's padded ranges as known at the time,
+// it hands out exactly as many.
+type holeRewriter interface {
+	feed(input []byte, holes [][2]int64, out func([]byte))
+	finish(out func([]byte))
+}
+
+type matroskaRewriter struct {
+	fill *voidFill
+	plan *voidPlan
+}
+
+func (m matroskaRewriter) feed(input []byte, holes [][2]int64, out func([]byte)) {
+	m.fill.feed(input, holes, m.plan, out)
+}
+
+func (m matroskaRewriter) finish(out func([]byte)) { m.fill.finish(out) }
+
+// voidReader serves a file through a hole rewriter: for a Matroska file its
+// zero-filled bytes go out as EBML a demuxer skips. Every request has its own.
 type voidReader struct {
 	src     io.ReadSeeker
 	damage  *contentDamage
 	size    int64
-	fill    *voidFill
+	newFill func(start int64) holeRewriter
+	fill    holeRewriter
 	in, out int64 // The next byte to read from src, and the next to hand out.
 	ready   []byte
 	buf     []byte
@@ -248,7 +301,13 @@ type voidReader struct {
 }
 
 func newVoidReader(src io.ReadSeeker, damage *contentDamage, size int64) *voidReader {
-	return &voidReader{src: src, damage: damage, size: size}
+	return newRewriteReader(src, damage, size, func(start int64) holeRewriter {
+		return matroskaRewriter{fill: newVoidFill(start, size), plan: &damage.plan}
+	})
+}
+
+func newRewriteReader(src io.ReadSeeker, damage *contentDamage, size int64, newFill func(start int64) holeRewriter) *voidReader {
+	return &voidReader{src: src, damage: damage, size: size, newFill: newFill}
 }
 
 func (v *voidReader) Seek(off int64, whence int) (int64, error) {
@@ -289,7 +348,7 @@ func (v *voidReader) Read(p []byte) (int, error) {
 			if _, err := v.src.Seek(v.out, io.SeekStart); err != nil {
 				return 0, err
 			}
-			v.fill, v.in = newVoidFill(v.out, v.size), v.out
+			v.fill, v.in = v.newFill(v.out), v.out
 		}
 		if v.buf == nil {
 			v.buf = make([]byte, 256<<10)
@@ -298,7 +357,7 @@ func (v *voidReader) Read(p []byte) (int, error) {
 		emit := func(b []byte) { v.ready = append(v.ready, b...) }
 		if n > 0 {
 			// Damage found by this read is already recorded: its zeros are rewritten now.
-			v.fill.feed(v.buf[:n], v.damage.holes(), &v.damage.plan, emit)
+			v.fill.feed(v.buf[:n], v.damage.holes(), emit)
 			v.in += int64(n)
 		}
 		if err != nil || v.in >= v.size {

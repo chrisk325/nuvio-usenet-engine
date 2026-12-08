@@ -52,8 +52,9 @@ type Session struct {
 	repairs   *repairManager
 	repairKey string
 	repair    atomic.Pointer[sessionRepair]
-	// voids rewrites what the selected Matroska file lost to zeros as Void elements.
-	voids bool
+	// rewrite is how what the selected file lost to zeros is rewritten for its
+	// player: as Matroska Voids, AVI JUNK chunks or MP4 filler frames.
+	rewrite holeRewrite
 }
 
 // sessionRepair is what queueing a session's release for repair takes.
@@ -405,8 +406,10 @@ func (s *Server) open(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil {
 		c := v.content
-		v.voids = req.Config.HoleFilling && (req.Config.MatroskaHoleFill == nil || *req.Config.MatroskaHoleFill) &&
-			isMatroskaName(c.Name) && c.aes == nil && c.nested == nil
+		if req.Config.HoleFilling && (req.Config.MatroskaHoleFill == nil || *req.Config.MatroskaHoleFill) &&
+			c.aes == nil && c.nested == nil {
+			v.rewrite = holeRewriteFor(c.Name)
+		}
 	}
 	trace.mark("content_selected")
 	if err != nil {
@@ -565,10 +568,36 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	reader.end = boundedRangeEnd(r)
 	defer reader.Close()
 	var served io.ReadSeeker = session.trace.reader(reader)
-	if session.voids {
-		served = newVoidReader(served, session.content.damageState(), session.content.Size)
-	}
+	served = session.rewriteReader(served)
 	serveMedia(w, r, session.content.Name, served, &session.failure)
+}
+
+// rewriteReader serves the session's file through its hole rewriter, if any.
+func (v *Session) rewriteReader(src io.ReadSeeker) io.ReadSeeker {
+	c := v.content
+	damage, size := c.damageState(), c.Size
+	switch v.rewrite {
+	case rewriteMatroska:
+		return newVoidReader(src, damage, size)
+	case rewriteAVI:
+		return newRewriteReader(src, damage, size, func(start int64) holeRewriter {
+			return newRiffFill(start, size, damage.aviMovi(), &damage.plan)
+		})
+	case rewriteMP4:
+		index := func() *mp4Index {
+			return damage.mp4Samples(func() (*mp4Index, error) {
+				// Its own reader: the moov is never filled with zeros, and a probe never fills.
+				r := c.Reader(v.ctx, 0)
+				r.probe = true
+				defer r.Close()
+				return loadMP4Index(r, size)
+			})
+		}
+		return newRewriteReader(src, damage, size, func(start int64) holeRewriter {
+			return newMP4Fill(start, index)
+		})
+	}
+	return src
 }
 
 // boundedRangeEnd is the exclusive end of a single bounded Range request

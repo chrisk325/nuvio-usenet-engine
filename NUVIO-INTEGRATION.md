@@ -258,6 +258,21 @@ overlapping ranges agree, and a range starting where a Void was placed gets the
 same Void. What can't be rewritten (damage inside an element header or under an
 unknown-size element) is served as zeros, as before.
 
+An AVI (`.avi`) gets the same treatment with RIFF chunks: a chunk whose header is
+intact and whose bytes were damaged goes out as a `JUNK` chunk of the same size
+(only its id changes), and damage over chunk headers becomes one `JUNK` chunk to
+the next valid chunk or the end of its list, found at most 16 MiB ahead. Chunks up
+to 64 MiB are held whole before they go out; larger ones are served as they are.
+
+An MP4 (`.mp4`, `.m4v`, `.mov`) finds its frames through the tables in its `moov`,
+so there is nothing in `mdat` to mark as skippable. Once the file has damage, the
+engine reads those tables, and each H.264 or HEVC frame with damaged bytes goes out
+as filler NAL units of the same size, which decoders discard: the frame is
+missing rather than decoded from zeros. Audio frames and fragmented MP4s (whose
+frames no `moov` lists) are served with their zeros. All three rewrites are
+switched by `config.matroskaHoleFill`, named for the format it first covered;
+the AVI and MP4 ones are this engine's own, not AIOStreams'.
+
 Filling cannot restore missing audio or video: the damaged frames are lost, and
 playback can glitch there. PAR2 reconstruction is separate: see **Rebuild from PAR2**. If filling exceeds either limit, normal terminal failure
 and source fallback take over. Diagnostics include `filledArticles`,
