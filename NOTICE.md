@@ -30,7 +30,11 @@ changes: a portable table kernel replaces the SIMD kernels; holes whose place in
 their file isn't known yet are planned for from their posted size and placed by
 the first pass, which runs again if one turns out to lie in a slice it already
 folded; rebuilt articles are kept in their own folder beside the NZB cache and
-served through the session's article client.
+served through the session's article client; where a release's articles are
+cut evenly and its slices are wider than what was lost, a narrow read first
+reads only the places within the slices that the lost articles hold, then the
+rest of each lost slice, falling back to reading every byte when an article
+isn't where the even cut puts it or a rebuilt slice fails its checksum.
 
 Matroska hole rewriting and container protection (`internal/engine/ebml_fill.go`,
 `container_damage.go`) are a Go port of `usenet/src/ebml`, `usenet/src/container.rs`
