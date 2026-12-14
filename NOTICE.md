@@ -38,7 +38,9 @@ isn't where the even cut puts it or a rebuilt slice fails its checksum; the
 narrow read reads only each recovery block's window, hopping between packet
 headers, checks its solution against spare recovery rows in place of reading
 large lost slices whole for their MD5, and leaves the census of every article
-to repairs that read everything.
+to repairs that read everything. A file whose first articles are lost is
+placed from the first article read after them, and recovery progress is
+counted in bytes.
 
 Matroska hole rewriting and container protection (`internal/engine/ebml_fill.go`,
 `container_damage.go`) are a Go port of `usenet/src/ebml`, `usenet/src/container.rs`

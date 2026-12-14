@@ -885,24 +885,10 @@ func (rb *repairRebuild) fold(repair *par2Repair, window [2]int64, pass, passes 
 		var at, partLen int64
 		havePartLen := false
 		gathering, gatherSlice, gatherHoled := false, int64(0), false
-		err := j.articles(c.posted, wanted, func(seg int, data []byte) error {
-			var x, y int64
-			switch {
-			case ranges[seg].ok:
-				x, y = ranges[seg].begin, ranges[seg].end
-			case data != nil:
-				x, y = at, at+int64(len(data))
-			case seg+1 == segments:
-				x, y = at, length
-			case havePartLen:
-				x, y = at, at+partLen
-			default:
-				return errRepairMismatch
-			}
-			if data != nil && seg+1 < segments && !havePartLen {
-				partLen, havePartLen = int64(len(data)), true
-			}
-			at = y
+		// Lost articles at a file's start whose place isn't known wait for
+		// the first article read, which gives their length.
+		var leading []int
+		place := func(seg int, x, y int64, data []byte) {
 			if data == nil {
 				lost.add(c.posted, seg, x, y, file.first, slice)
 				rel.addHole(c.posted, seg)
@@ -939,9 +925,49 @@ func (rb *repairRebuild) fold(repair *par2Repair, window [2]int64, pass, passes 
 					gathering = false
 				}
 			}
+		}
+		err := j.articles(c.posted, wanted, func(seg int, data []byte) error {
+			var x, y int64
+			if len(leading) > 0 && data != nil && !ranges[seg].ok {
+				at = int64(len(leading)) * int64(len(data))
+			}
+			switch {
+			case ranges[seg].ok:
+				x, y = ranges[seg].begin, ranges[seg].end
+			case data != nil:
+				x, y = at, at+int64(len(data))
+			case seg+1 == segments && len(leading) == 0:
+				x, y = at, length
+			case havePartLen:
+				x, y = at, at+partLen
+			case data == nil && at == 0 && seg+1 < segments:
+				leading = append(leading, seg)
+				return nil
+			default:
+				return errRepairMismatch
+			}
+			if len(leading) > 0 {
+				// The articles before this one: each as long as it, and
+				// ending where it begins.
+				if data == nil || seg+1 == segments || x != int64(len(leading))*int64(len(data)) {
+					return errRepairMismatch
+				}
+				for k, l := range leading {
+					place(l, int64(k)*int64(len(data)), int64(k+1)*int64(len(data)), nil)
+				}
+				leading = nil
+			}
+			if data != nil && seg+1 < segments && !havePartLen {
+				partLen, havePartLen = int64(len(data)), true
+			}
+			at = y
+			place(seg, x, y, data)
 			j.report(RepairReading, done+y, total*int64(passes))
 			return nil
 		})
+		if err == nil && len(leading) > 0 {
+			err = errRepairMismatch
+		}
 		if err != nil {
 			return false, err
 		}
@@ -1038,17 +1064,25 @@ func (rb *repairRebuild) guessLayout() (int64, error) {
 		}
 	}
 	if common == 0 {
-		// Nothing read of the release yet: its first article that isn't lost.
+		// Nothing read of the release yet: its first article that isn't lost
+		// and isn't a file's last. Playback often finds a file's first article
+		// lost, so not only first articles are tried.
+	learn:
 		for _, c := range rb.covered {
 			p := rel.files[c.posted]
-			if len(p.ids) < 2 || rel.holes[c.posted][0] {
-				continue
-			}
-			if err := rb.job.articles(c.posted, []int{0}, func(int, []byte) error { return nil }); err != nil {
-				return 0, err
-			}
-			if common = partLenOf(c.posted); common > 0 {
-				break
+			for seg := 0; seg+1 < len(p.ids); seg++ {
+				if rel.holes[c.posted][seg] {
+					continue
+				}
+				if err := rb.job.articles(c.posted, []int{seg}, func(int, []byte) error { return nil }); err != nil {
+					return 0, err
+				}
+				if common = partLenOf(c.posted); common > 0 {
+					break learn
+				}
+				if !rel.holes[c.posted][seg] {
+					break // Read but not placed: this file tells no more.
+				}
 			}
 		}
 	}
@@ -1370,6 +1404,7 @@ func (r *repairRecovery) readThrough(repair *par2Repair, window [2]int64) error 
 	r.blocks = nil
 	r.ends = make(map[int][]int64)
 	taken := make(map[uint32]bool)
+	var read int64
 	for _, file := range r.volumes {
 		if repair.full() {
 			break
@@ -1391,7 +1426,11 @@ func (r *repairRecovery) readThrough(repair *par2Repair, window [2]int64) error 
 			})
 			at += int64(len(b))
 			ends = append(ends, at)
-			j.report(RepairRecovery, int64(repair.started()), int64(repair.capacity()))
+			// Counted in bytes: a block is a slice long, often minutes of a
+			// slow link, and the blocks' count would sit still meanwhile.
+			read += int64(len(b))
+			want := int64(repair.capacity()) * packetLen
+			j.report(RepairRecovery, min(read, want), want)
 			if repair.full() {
 				return errRepairEnough
 			}

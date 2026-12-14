@@ -494,3 +494,36 @@ func TestRepairHopChecksTheCut(t *testing.T) {
 		t.Fatalf("uneven cut: %v", err)
 	}
 }
+
+// Playback often finds a file's first article lost: the narrow read learns the
+// articles' length from the next one, with nothing of the release read before.
+func TestRepairNarrowFirstArticleLost(t *testing.T) {
+	wholeSlicesOff(t)
+	const part, slice = 10_000, 200_000
+	sizes := [][]int{evenSizes(6_000_000, part)}
+	fx := newNarrowFixture(t, sizes, slice, 6, []string{"f0-s0@test"})
+	result, kept, err := fx.repairKnowing(t, 64<<20, map[string]bool{"f0-s0@test": true}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.checkRebuilt(t, kept, map[string][2]int{"f0-s0@test": {0, 0}})
+	if result.Read >= fx.total/4 {
+		t.Fatalf("read %d bytes of a %d-byte release", result.Read, fx.total)
+	}
+	t.Logf("read %d bytes of a %d-byte release", result.Read, fx.total)
+}
+
+// A release read whole whose file lost its first articles: they are placed
+// from the first article read after them.
+func TestRepairReadsEverythingFirstArticlesLost(t *testing.T) {
+	const slice = 100_000
+	sizes := evenSizes(1_000_000, 10_000)
+	sizes[20], sizes[21] = 9_000, 11_000
+	lose := map[string][2]int{"f0-s0@test": {0, 0}, "f0-s1@test": {0, 1}}
+	fx := newNarrowFixture(t, [][]int{sizes}, slice, 6, []string{"f0-s0@test", "f0-s1@test"})
+	_, kept, err := fx.repairKnowing(t, 64<<20, map[string]bool{"f0-s0@test": true}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.checkRebuilt(t, kept, lose)
+}
