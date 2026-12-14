@@ -142,6 +142,41 @@ func (r *par2Repair) finish(lost []int, out func(n int, b []byte)) bool {
 	return true
 }
 
+// finishChecked is finish, then a check of the solution against every row
+// beyond the lost slices' own: with every present slice folded out, each must
+// equal what the solved slices give it. A wrong byte anywhere that went into
+// the rows — a present slice's, a recovery block's — leaves a row that
+// disagrees but for chance odds of 1 in 65536 a word. The rows checked; agree
+// is false when any disagrees.
+func (r *par2Repair) finishChecked(lost []int, out func(n int, b []byte)) (solved bool, checked int, agree bool) {
+	k := len(lost)
+	if k > len(r.rows) {
+		return false, 0, false
+	}
+	extras := append([][]byte(nil), r.rows[k:]...)
+	exponents := append([]uint32(nil), r.exponents[k:]...)
+	f := field()
+	solved = r.finish(lost, func(n int, b []byte) {
+		for i, e := range exponents {
+			newCoef(f.pow(r.constants[lost[n]], e)).mulAdd(extras[i][:r.width], b[:r.width])
+		}
+		out(n, b)
+	})
+	if !solved {
+		return false, 0, false
+	}
+	agree = true
+	for _, row := range extras {
+		for _, c := range row[:r.width] {
+			if c != 0 {
+				agree = false
+				break
+			}
+		}
+	}
+	return true, len(extras), agree
+}
+
 // mulAddWide is rows[i] ^= coefs[i] * src, with the rows shared among
 // goroutines when there is enough work for them.
 func mulAddWide(rows [][]byte, coefs []*gfCoef, src []byte) {

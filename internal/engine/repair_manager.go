@@ -198,10 +198,8 @@ func (m *repairManager) repair(t *repairTask) {
 		}
 		m.mu.Unlock()
 	}}
-	if err := job.check(); err != nil {
-		m.finish(t.key, nil, err)
-		return
-	}
+	// The census of every article runs inside run, only when the narrow read
+	// can't do without it.
 	// The engine logs nothing (its output can name releases); the outcome is
 	// in the session diagnostics and GET /repairs.
 	result, err := job.run(t.room, m.staging, t.key, m.local.put)

@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -32,7 +33,14 @@ func evenSizes(length, part int) []int {
 	return out
 }
 
+// narrowVolumeHook changes the recovery volume's bytes before it is posted.
+type narrowVolumeHook func(volume []byte, slice int)
+
 func newNarrowFixture(t *testing.T, sizes [][]int, slice int, blocks int, lose []string, corrupt ...string) *narrowFixture {
+	return newNarrowFixtureHooked(t, sizes, slice, blocks, lose, nil, corrupt...)
+}
+
+func newNarrowFixtureHooked(t *testing.T, sizes [][]int, slice int, blocks int, lose []string, hook narrowVolumeHook, corrupt ...string) *narrowFixture {
 	t.Helper()
 	seed := uint64(11)
 	var inputs []inputFile
@@ -55,6 +63,9 @@ func newNarrowFixture(t *testing.T, sizes [][]int, slice int, blocks int, lose [
 		exps[i] = uint32(i)
 	}
 	index, volume := makePar2(par2Files, slice, exps)
+	if hook != nil {
+		hook(volume, slice)
+	}
 	// The PAR2 files are posted in the same articles as the rest.
 	part := sizes[0][0]
 	inputs = append(inputs,
@@ -121,15 +132,25 @@ func (fx *narrowFixture) play(t *testing.T) {
 
 func (fx *narrowFixture) repair(t *testing.T, room int64) (*repairResult, map[string]repairedArticle, error) {
 	t.Helper()
-	rel, err := snapshotRelease(fx.files, nil)
+	return fx.repairKnowing(t, room, nil, true)
+}
+
+// repairKnowing repairs with known as the articles playback found missing,
+// running the census first when census is set, as the tests of the narrow
+// read's planning do; the engine leaves it to run.
+func (fx *narrowFixture) repairKnowing(t *testing.T, room int64, known map[string]bool, census bool) (*repairResult, map[string]repairedArticle, error) {
+	t.Helper()
+	rel, err := snapshotRelease(fx.files, known)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	job := &repairJob{ctx: ctx, fetch: clientFetcher{fx.pool}, rel: rel, window: repairWindow}
-	if err := job.check(); err != nil {
-		t.Fatal(err)
+	if census {
+		if err := job.check(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	kept := map[string]repairedArticle{}
 	result, err := job.run(room, t.TempDir(), "test", func(a repairedArticle) error { kept[a.id] = a; return nil })
@@ -325,4 +346,151 @@ func TestRepairNarrowFindsMoreLostOnTheWay(t *testing.T) {
 		t.Fatalf("read %d bytes of a %d-byte release", result.Read, fx.total)
 	}
 	t.Logf("read %d bytes of a %d-byte release", result.Read, fx.total)
+}
+
+// wholeSlicesOff makes the narrow read rely on its spare rows, however small
+// the lost slices, for the test.
+func wholeSlicesOff(t *testing.T) {
+	old := narrowWholeSlices
+	narrowWholeSlices = 0
+	t.Cleanup(func() { narrowWholeSlices = old })
+}
+
+// With spare rows checking each pass, the lost slices aren't read whole: the
+// repair reads the lost places, a few articles about each, and the recovery
+// blocks' windows.
+func TestRepairNarrowChecksWithSpareRows(t *testing.T) {
+	wholeSlicesOff(t)
+	const part, slice = 10_000, 200_000
+	sizes := [][]int{evenSizes(6_000_017, part), evenSizes(2_000_003, part)}
+	lose := map[string][2]int{"f0-s13@test": {0, 13}, "f0-s45@test": {0, 45}, "f1-s200@test": {1, 200}}
+	fx := newNarrowFixture(t, sizes, slice, 6, []string{"f0-s13@test", "f0-s45@test", "f1-s200@test"})
+	fx.play(t)
+	result, kept, err := fx.repair(t, 64<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.checkRebuilt(t, kept, lose)
+	t.Logf("read %d bytes of a %d-byte release", result.Read, fx.total)
+	// Three windows: a few articles of each of 41 slices each, no slice whole.
+	if result.Read >= fx.total/4 {
+		t.Fatalf("read %d bytes of a %d-byte release", result.Read, fx.total)
+	}
+}
+
+// A recovery block wrong where the window reads it: its packet's MD5 can't be
+// checked from a window, but the spare rows disagree, and the repair reads
+// everything instead, where the bad packet fails its MD5 and is passed over.
+func TestRepairNarrowCatchesABadRecoveryBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		whole bool
+	}{{"spare rows", false}, {"whole slices", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !tc.whole {
+				wholeSlicesOff(t)
+			}
+			const part, slice = 10_000, 200_000
+			sizes := [][]int{evenSizes(4_000_000, part)}
+			// The lost article is 130000-140000 of its slice; the first
+			// block's bytes there are changed.
+			hook := func(volume []byte, slice int) {
+				volume[64+4+135_000] ^= 0x5a
+			}
+			fx := newNarrowFixtureHooked(t, sizes, slice, 8, []string{"f0-s13@test"}, hook)
+			fx.play(t)
+			result, kept, err := fx.repair(t, 64<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fx.checkRebuilt(t, kept, map[string][2]int{"f0-s13@test": {0, 13}})
+			if result.Read < fx.total {
+				t.Fatalf("read %d bytes of a %d-byte release; a repair that doesn't check is read whole", result.Read, fx.total)
+			}
+		})
+	}
+}
+
+// The engine leaves the census to run: a narrow read rebuilds what playback
+// found missing without checking every article first. A lost article it
+// never reads past is left for a repair of its own.
+func TestRepairNarrowNeedsNoCensus(t *testing.T) {
+	wholeSlicesOff(t)
+	const part, slice = 10_000, 200_000
+	sizes := [][]int{evenSizes(6_000_000, part)}
+	fx := newNarrowFixture(t, sizes, slice, 6, []string{"f0-s13@test", "f0-s290@test"})
+	fx.play(t)
+	result, kept, err := fx.repairKnowing(t, 64<<20, map[string]bool{"f0-s13@test": true}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.checkRebuilt(t, kept, map[string][2]int{"f0-s13@test": {0, 13}})
+	if result.Read >= fx.total/4 {
+		t.Fatalf("read %d bytes of a %d-byte release", result.Read, fx.total)
+	}
+	t.Logf("read %d bytes of a %d-byte release", result.Read, fx.total)
+}
+
+// Without the census, a repair that falls back to reading everything runs it
+// first, so it plans from all the release has lost, as before.
+func TestRepairFallbackRunsTheCensus(t *testing.T) {
+	const slice = 100_000
+	sizes := evenSizes(1_000_000, 10_000)
+	sizes[20], sizes[21] = 9_000, 11_000
+	fx := newNarrowFixture(t, [][]int{sizes}, slice, 6, []string{"f0-s50@test", "f0-s80@test"})
+	fx.play(t)
+	_, kept, err := fx.repairKnowing(t, 64<<20, map[string]bool{"f0-s50@test": true}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.checkRebuilt(t, kept, map[string][2]int{"f0-s50@test": {0, 50}, "f0-s80@test": {0, 80}})
+}
+
+// Holes known only outside the set's files: the census looks for some inside.
+func TestRepairWithoutCoveredHolesRunsTheCensus(t *testing.T) {
+	const part, slice = 10_000, 200_000
+	sizes := [][]int{evenSizes(2_000_000, part)}
+	fx := newNarrowFixture(t, sizes, slice, 6, []string{"f0-s13@test", "f2-s1@test"})
+	fx.play(t)
+	_, kept, err := fx.repairKnowing(t, 64<<20, map[string]bool{"f2-s1@test": true}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.checkRebuilt(t, kept, map[string][2]int{"f0-s13@test": {0, 13}})
+}
+
+func TestRepairHopChecksTheCut(t *testing.T) {
+	const part, slice = 10_000, 200_000
+	sizes := [][]int{evenSizes(1_000_000, part)}
+	fx := newNarrowFixture(t, sizes, slice, 6, nil)
+	rel, err := snapshotRelease(fx.files, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := &repairJob{ctx: context.Background(), fetch: clientFetcher{fx.pool}, rel: rel, window: repairWindow}
+	hop, err := job.newHop(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range [][2]int64{{0, 1}, {9_999, 2}, {123_456, 30_000}, {999_990, 10}} {
+		b, err := hop.readAt(at[0], at[1])
+		if err != nil || !bytes.Equal(b, fx.data[0][at[0]:at[0]+at[1]]) {
+			t.Fatalf("readAt(%d, %d) = %v", at[0], at[1], err)
+		}
+	}
+	if _, err := hop.readAt(999_990, 11); !errors.Is(err, errRepairLayout) {
+		t.Fatalf("read past the end: %v", err)
+	}
+	// A cut that isn't even is refused on the first article out of place.
+	uneven := evenSizes(1_000_000, part)
+	uneven[3], uneven[4] = 9_000, 11_000
+	fx = newNarrowFixture(t, [][]int{uneven}, slice, 6, nil)
+	rel, _ = snapshotRelease(fx.files, nil)
+	job = &repairJob{ctx: context.Background(), fetch: clientFetcher{fx.pool}, rel: rel, window: repairWindow}
+	if hop, err = job.newHop(0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hop.readAt(45_000, 10); !errors.Is(err, errRepairLayout) {
+		t.Fatalf("uneven cut: %v", err)
+	}
 }

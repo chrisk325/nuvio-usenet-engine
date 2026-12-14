@@ -19,9 +19,19 @@ package engine
 // lost slice, so each rebuilt slice is still checked whole before it is kept.
 // Anything that doesn't fit that plan, or doesn't check, reads every byte as
 // before.
+//
+// The narrow read reads no more than it must elsewhere too. It doesn't check
+// every article first: what it reads shows what is lost, and only a repair
+// that falls back to reading everything runs the census. It takes each
+// recovery block's window, not the whole block, hopping from packet header to
+// packet header through the evenly cut volumes. And with rows to spare, it
+// checks the solution against them instead of reading every lost slice whole
+// for its MD5, which it then does only when the lost slices are small.
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -222,6 +232,8 @@ type repairJob struct {
 	progress func(RepairProgress)
 	window   int
 	read     atomic.Int64
+	// checked: the census has run.
+	checked bool
 }
 
 func (j *repairJob) report(stage RepairStage, done, total int64) {
@@ -415,6 +427,7 @@ func (l *repairLost) sorted() []int {
 // check is the original's census before a repair: every data article checked,
 // so the repair plans from all the release has lost.
 func (j *repairJob) check() error {
+	j.checked = true
 	type item struct{ file, seg int }
 	var all []item
 	for i, f := range j.rel.files {
@@ -528,6 +541,13 @@ func (j *repairJob) run(room int64, stagingDir string, key string, keep func(rep
 		available += int(v.blocks)
 		files[i] = v.file
 	}
+	if lost.count() == 0 && unplaced == 0 && !j.checked {
+		// Nothing known lost in the files the set covers: the census looks.
+		if err := j.check(); err != nil {
+			return nil, err
+		}
+		lost, unplaced = planLost(set, rel, covered)
+	}
 	if lost.count() > available {
 		return nil, repairDamageError{lost.count(), available}
 	}
@@ -548,8 +568,15 @@ func (j *repairJob) run(room int64, stagingDir string, key string, keep func(rep
 		return nil, err
 	}
 	// Every byte is read, as if the narrow read had never been tried; holes it
-	// found are kept, guessed places are not.
+	// found are kept, guessed places are not. The census plans it from all the
+	// release has lost.
 	rb.unguess()
+	rb.recovery.sparse, rb.checkRows = false, false
+	if !j.checked {
+		if err := j.check(); err != nil {
+			return nil, err
+		}
+	}
 	lost, unplaced = planLost(set, rel, covered)
 	if lost.count() > available {
 		return nil, repairDamageError{lost.count(), available}
@@ -574,7 +601,7 @@ func (j *repairJob) run(room int64, stagingDir string, key string, keep func(rep
 			return nil, repairDamageError{lost.count(), available}
 		}
 	}
-	rebuilt, err = rb.keep(lost, keep)
+	rebuilt, err = rb.keep(lost, keep, true)
 	if err != nil {
 		return nil, err
 	}
@@ -739,6 +766,9 @@ type repairRebuild struct {
 	recovery *repairRecovery
 	staging  *repairStaging
 	rows     [][]byte
+	// checkRows checks each pass's solution against its spare rows; unchecked
+	// is set when a pass had none to spare.
+	checkRows, unchecked bool
 }
 
 // passes runs a pass per window: rows from recovery blocks, every present
@@ -765,11 +795,25 @@ func (rb *repairRebuild) passes(lost *repairLost, rows int, windows [][2]int64) 
 		rb.job.report(RepairRebuilding, int64(pass), int64(len(windows)))
 		order := lost.sorted()
 		var staged error
-		solved := repair.finish(order, func(n int, b []byte) {
+		stage := func(n int, b []byte) {
 			if staged == nil {
 				staged = rb.staging.write(lost.slot(order[n]), window[0], b[:width])
 			}
-		})
+		}
+		var solved bool
+		if rb.checkRows {
+			var checked int
+			var agree bool
+			solved, checked, agree = repair.finishChecked(order, stage)
+			if solved && !agree {
+				return false, errRepairMismatch
+			}
+			if checked == 0 {
+				rb.unchecked = true
+			}
+		} else {
+			solved = repair.finish(order, stage)
+		}
 		if staged != nil {
 			return false, staged
 		}
@@ -927,10 +971,12 @@ func (rb *repairRebuild) narrow(available int, room int64, keep func(repairedArt
 			lost.add(c.posted, seg, g.begin, g.end, set.files[c.setFile].first, set.slice)
 		}
 	}
+	rb.recovery.sparse, rb.checkRows = true, true
 	for attempt := 0; attempt <= repairRetries; attempt++ {
 		if lost.count() > available {
 			return nil, 0, repairDamageError{lost.count(), available}
 		}
+		rb.unchecked = false
 		rows := min(lost.count()+repairSpare, available)
 		windows := narrowWindows(set, lost, partLen, rows, room)
 		if windows == nil {
@@ -945,7 +991,10 @@ func (rb *repairRebuild) narrow(available int, room int64, keep func(repairedArt
 		if !done || len(lost.parts) != parts {
 			continue
 		}
-		if err := rb.complete(lost); err != nil {
+		// Every pass checked against spare rows: the lost slices needn't be
+		// read whole for their MD5, unless that is cheap.
+		whole := rb.unchecked || int64(lost.count())*set.slice <= narrowWholeSlices
+		if err := rb.complete(lost, whole); err != nil {
 			return nil, 0, err
 		}
 		if len(lost.parts) != parts {
@@ -955,7 +1004,7 @@ func (rb *repairRebuild) narrow(available int, room int64, keep func(repairedArt
 		if err := rb.staging.extend(int64(lost.count()) * set.slice); err != nil {
 			return nil, 0, err
 		}
-		rebuilt, err := rb.keep(lost, keep)
+		rebuilt, err := rb.keep(lost, keep, whole)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -1074,6 +1123,10 @@ func (rb *repairRebuild) unguess() {
 	}
 }
 
+// narrowWholeSlices is the most the narrow read reads of lost slices to check
+// them whole by MD5 when spare rows have checked them already.
+var narrowWholeSlices int64 = 16 << 20
+
 // narrowWord is what a window's edges are aligned to: the field's words are
 // two bytes, little-endian, from the start of each slice, so a window starting
 // on one folds and solves the same words as a whole slice does.
@@ -1133,10 +1186,10 @@ func narrowWindows(set *par2Set, lost *repairLost, partLen int64, rows int, room
 }
 
 // complete reads the rest of each lost slice into its staging, every article
-// it holds that isn't lost, with the nearest such article either side of each
-// lost one, so its place is confirmed too. An article found lost is added to
-// lost, for the narrow read to read its place as well.
-func (rb *repairRebuild) complete(lost *repairLost) error {
+// it holds that isn't lost, when whole; and the nearest such article either
+// side of each lost one, so its place is confirmed too. An article found lost
+// is added to lost, for the narrow read to read its place as well.
+func (rb *repairRebuild) complete(lost *repairLost, whole bool) error {
 	rel, set, slice := rb.job.rel, rb.set, rb.set.slice
 	for _, c := range rb.covered {
 		first := set.files[c.setFile].first
@@ -1144,7 +1197,7 @@ func (rb *repairRebuild) complete(lost *repairLost) error {
 		holes := rel.holes[c.posted]
 		want := make(map[int]bool)
 		for seg, r := range p.ranges {
-			if holes[seg] || !r.ok {
+			if !whole || holes[seg] || !r.ok {
 				continue
 			}
 			for s := r.begin / slice; s < (r.end+slice-1)/slice; s++ {
@@ -1208,15 +1261,23 @@ func (rb *repairRebuild) complete(lost *repairLost) error {
 	return nil
 }
 
-// keep checks every rebuilt slice, then keeps the articles they rebuild; their ids.
-func (rb *repairRebuild) keep(lost *repairLost, keep func(repairedArticle) error) ([]string, error) {
+// keep checks every rebuilt slice whole by its MD5 when whole, then keeps the
+// articles they rebuild; their ids. Without whole, the rows the slices were
+// solved with have checked them.
+func (rb *repairRebuild) keep(lost *repairLost, keep func(repairedArticle) error, whole bool) ([]string, error) {
 	set, slice, rel := rb.set, rb.set.slice, rb.job.rel
-	whole := make([]byte, slice)
+	var b []byte
+	if whole {
+		b = make([]byte, slice)
+	}
 	for n, slot := range lost.slices {
-		if err := rb.staging.read(slot, 0, whole); err != nil {
+		if !whole {
+			break
+		}
+		if err := rb.staging.read(slot, 0, b); err != nil {
 			return nil, err
 		}
-		if !set.checks(n, whole) {
+		if !set.checks(n, b) {
 			return nil, errRepairMismatch
 		}
 	}
@@ -1279,6 +1340,9 @@ type repairRecovery struct {
 	blocks  []repairBlock
 	// ends is where each article the first pass read of a volume ends.
 	ends map[int][]int64
+	// sparse reads only each block's window, hopping through the volumes.
+	sparse bool
+	hops   map[int]*repairHop
 }
 
 type repairBlock struct {
@@ -1288,6 +1352,12 @@ type repairBlock struct {
 }
 
 func (r *repairRecovery) fill(repair *par2Repair, window [2]int64, first bool) error {
+	if r.sparse {
+		if first {
+			return r.hopThrough(repair, window)
+		}
+		return r.hopWindow(repair, window)
+	}
 	if first {
 		return r.readThrough(repair, window)
 	}
@@ -1381,6 +1451,211 @@ func (r *repairRecovery) readWindow(repair *par2Repair, window [2]int64) error {
 		j.report(RepairRecovery, int64(repair.started()), int64(repair.capacity()))
 	}
 	return nil
+}
+
+// hopThrough reads the volumes' recovery blocks' windows for repair's rows:
+// each packet's header, then, of a recovery block, its window, then on to the
+// next packet the header's length names. A volume that isn't cut evenly, or
+// whose packets don't follow each other, is left after the blocks taken from
+// it; one whose header article is lost, too.
+func (r *repairRecovery) hopThrough(repair *par2Repair, window [2]int64) error {
+	j := r.job
+	packetLen := par2RecoveryLen(r.set.slice)
+	r.blocks = nil
+	r.hops = make(map[int]*repairHop)
+	taken := make(map[uint32]bool)
+	j.report(RepairRecovery, 0, int64(repair.capacity()))
+	for _, file := range r.volumes {
+		if repair.full() {
+			break
+		}
+		hop, err := j.newHop(file)
+		if errors.Is(err, errRepairNarrow) || errors.Is(err, errRepairHopLost) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		r.hops[file] = hop
+		for at := int64(0); at+64 <= hop.size && !repair.full(); {
+			head, err := hop.readAt(at, min(68, hop.size-at))
+			if errors.Is(err, errRepairHopLost) || errors.Is(err, errRepairLayout) {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			n := int64(binary.LittleEndian.Uint64(head[8:16]))
+			if !bytes.Equal(head[:8], par2Magic) || n < 64 || n > hop.size-at {
+				break
+			}
+			if isPar2Recovery(head[48:64]) && n == packetLen && len(head) == 68 {
+				exponent := binary.LittleEndian.Uint32(head[64:68])
+				if !taken[exponent] {
+					b, err := hop.readAt(at+68+window[0], window[1]-window[0])
+					switch {
+					case errors.Is(err, errRepairHopLost):
+						// Another block stands in.
+					case errors.Is(err, errRepairLayout):
+						at = hop.size
+						continue
+					case err != nil:
+						return err
+					default:
+						taken[exponent] = true
+						repair.add(exponent, b)
+						r.blocks = append(r.blocks, repairBlock{exponent, file, at + 68})
+						j.report(RepairRecovery, int64(repair.started()), int64(repair.capacity()))
+					}
+				}
+			}
+			at += n
+		}
+	}
+	return nil
+}
+
+// hopWindow reads later passes' windows of the blocks hopThrough found.
+func (r *repairRecovery) hopWindow(repair *par2Repair, window [2]int64) error {
+	j := r.job
+	for _, block := range r.blocks {
+		if repair.full() {
+			break
+		}
+		hop := r.hops[block.file]
+		b, err := hop.readAt(block.at+window[0], window[1]-window[0])
+		switch {
+		case errors.Is(err, errRepairHopLost):
+			// Lost since the first pass: another block stands in.
+			continue
+		case err != nil:
+			return err
+		}
+		repair.add(block.exponent, b)
+		j.report(RepairRecovery, int64(repair.started()), int64(repair.capacity()))
+	}
+	return nil
+}
+
+// errRepairHopLost: an article a hop needs is lost.
+var errRepairHopLost = errors.New("an article the hop needs is lost")
+
+// repairHopCache is the most articles a hop keeps for the reads that follow.
+const repairHopCache = 16
+
+// repairHop reads byte ranges of a posted file cut into even articles,
+// fetching only the articles a range touches, each checked against where the
+// even cut puts it.
+type repairHop struct {
+	job           *repairJob
+	file          int
+	size, partLen int64
+	cache         map[int][]byte
+}
+
+// newHop reads a posted file's first article for its size and cut;
+// errRepairNarrow when its articles can't be cut evenly.
+func (j *repairJob) newHop(file int) (*repairHop, error) {
+	ids := j.rel.files[file].ids
+	if len(ids) == 0 {
+		return nil, errRepairNarrow
+	}
+	got := j.get(j.ctx, ids[0])
+	if got.err != nil {
+		return nil, got.err
+	}
+	if got.lost {
+		return nil, errRepairHopLost
+	}
+	j.read.Add(int64(len(got.data)))
+	n, size, partLen := int64(len(ids)), got.meta.FileSize, int64(len(got.data))
+	switch {
+	case size <= 0 || partLen <= 0:
+		return nil, errRepairNarrow
+	case n == 1:
+		if partLen != size {
+			return nil, errRepairNarrow
+		}
+	case got.meta.Part != 1 || got.meta.PartBegin != 0 || (n-1)*partLen >= size || size > n*partLen:
+		return nil, errRepairNarrow
+	}
+	return &repairHop{job: j, file: file, size: size, partLen: partLen, cache: map[int][]byte{0: got.data}}, nil
+}
+
+// readAt is the file's n bytes from at, which the file must hold.
+func (h *repairHop) readAt(at, n int64) ([]byte, error) {
+	if at < 0 || n < 0 || at+n > h.size {
+		return nil, errRepairLayout
+	}
+	if n == 0 {
+		return []byte{}, nil
+	}
+	first, last := int(at/h.partLen), int((at+n-1)/h.partLen)
+	type fetched struct {
+		seg int
+		r   repairFetched
+	}
+	var want []int
+	for seg := first; seg <= last; seg++ {
+		if _, ok := h.cache[seg]; !ok {
+			want = append(want, seg)
+		}
+	}
+	results := make(chan fetched, len(want))
+	for _, seg := range want {
+		id := h.job.rel.files[h.file].ids[seg]
+		go func() { results <- fetched{seg, h.job.get(h.job.ctx, id)} }()
+	}
+	got := make(map[int][]byte, len(want))
+	var failed error
+	for range want {
+		f := <-results
+		switch {
+		case failed != nil:
+		case f.r.err != nil:
+			failed = f.r.err
+		case f.r.lost:
+			failed = errRepairHopLost
+		default:
+			h.job.read.Add(int64(len(f.r.data)))
+			begin := int64(f.seg) * h.partLen
+			size := min(h.partLen, h.size-begin)
+			m := f.r.meta
+			if int64(len(f.r.data)) != size || (m.Part != int64(f.seg+1) && !(m.Part == 0 && f.seg == 0)) || (m.Part != 0 && m.PartBegin != begin) {
+				failed = errRepairLayout
+			} else {
+				got[f.seg] = f.r.data
+			}
+		}
+	}
+	if h.job.ctx.Err() != nil {
+		return nil, errRepairStopped
+	}
+	if failed != nil {
+		return nil, failed
+	}
+	out := make([]byte, 0, n)
+	for seg := first; seg <= last; seg++ {
+		b, ok := got[seg]
+		if !ok {
+			b = h.cache[seg]
+		}
+		begin := int64(seg) * h.partLen
+		lo, hi := max(at, begin)-begin, min(at+n, begin+int64(len(b)))-begin
+		out = append(out, b[lo:hi]...)
+	}
+	// The next read starts where this one ended, in its last article.
+	if len(h.cache)+len(got) > repairHopCache {
+		last := h.cache[last]
+		clear(h.cache)
+		if last != nil {
+			h.cache[int((at+n-1)/h.partLen)] = last
+		}
+	}
+	for seg, b := range got {
+		h.cache[seg] = b
+	}
+	return out, nil
 }
 
 // repairStaging keeps rebuilt slices on disk while a repair's passes solve
