@@ -28,6 +28,8 @@ type repairState struct {
 	Error    string         `json:"error,omitempty"`
 	Result   *repairResult  `json:"result,omitempty"`
 	cancel   context.CancelFunc
+	// job, while it runs: its counts are read live.
+	job *repairJob
 }
 
 // repairTask is what a session hands the queue: its release, copied, and the
@@ -125,8 +127,7 @@ func (m *repairManager) state(key string) *repairState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if st := m.states[key]; st != nil {
-		c := *st
-		c.cancel = nil
+		c := st.snapshot()
 		return &c
 	}
 	return nil
@@ -140,9 +141,7 @@ func (m *repairManager) all() map[string]repairState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for k, st := range m.states {
-		c := *st
-		c.cancel = nil
-		out[k] = c
+		out[k] = st.snapshot()
 	}
 	return out
 }
@@ -183,7 +182,16 @@ func (m *repairManager) repair(t *repairTask) {
 		m.mu.Unlock()
 		return
 	}
-	st.Queued, st.cancel = false, cancel
+	job := &repairJob{ctx: ctx, rel: t.rel, window: repairWindow, progress: func(p RepairProgress) {
+		m.mu.Lock()
+		if st := m.states[t.key]; st != nil && !st.Finished {
+			st.Progress = p
+		}
+		m.mu.Unlock()
+	}}
+	// It names its first step as it leaves the queue.
+	job.last = RepairProgress{Stage: RepairRecovery, Step: RepairStepConnecting}
+	st.Queued, st.cancel, st.job, st.Progress = false, cancel, job, job.last
 	m.mu.Unlock()
 	lease, err := m.pools.acquireForRequest(m.ctx, ctx, t.providers, t.priorities, t.allowPrivate)
 	if err != nil {
@@ -191,13 +199,7 @@ func (m *repairManager) repair(t *repairTask) {
 		return
 	}
 	defer lease.Close()
-	job := &repairJob{ctx: ctx, fetch: lease, rel: t.rel, window: repairWindow, progress: func(p RepairProgress) {
-		m.mu.Lock()
-		if st := m.states[t.key]; st != nil && !st.Finished {
-			st.Progress = p
-		}
-		m.mu.Unlock()
-	}}
+	job.fetch = lease
 	// The census of every article runs inside run, only when the narrow read
 	// can't do without it.
 	// The engine logs nothing (its output can name releases); the outcome is
@@ -206,11 +208,24 @@ func (m *repairManager) repair(t *repairTask) {
 	m.finish(t.key, result, err)
 }
 
+// snapshot is st to hand out, its counts read live; under the manager's lock.
+func (st *repairState) snapshot() repairState {
+	c := *st
+	c.cancel, c.job = nil, nil
+	if st.job != nil {
+		c.Progress = st.job.live(c.Progress)
+	}
+	return c
+}
+
 func (m *repairManager) finish(key string, result *repairResult, err error) {
 	m.mu.Lock()
 	st := m.states[key]
 	if st != nil && !st.Finished {
-		st.Queued, st.Finished, st.OK, st.Result, st.cancel = false, true, err == nil, result, nil
+		if st.job != nil {
+			st.Progress = st.job.live(st.Progress)
+		}
+		st.Queued, st.Finished, st.OK, st.Result, st.cancel, st.job = false, true, err == nil, result, nil, nil
 		if err != nil {
 			st.Error = err.Error()
 		}

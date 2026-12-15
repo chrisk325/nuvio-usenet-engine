@@ -65,6 +65,9 @@ func TestServerRepairFirstArticleLost(t *testing.T) {
 			if !st.OK || st.Result == nil || st.Result.Articles != 1 {
 				t.Fatalf("repair = %+v", st)
 			}
+			if p := st.Progress; p.Read != st.Result.Read || p.Articles == 0 || p.Missing == 0 || p.Errors != 0 || p.Step != RepairStepSolving {
+				t.Fatalf("the progress's counts = %+v", p)
+			}
 			if c := provider.Counters(); c.Stats != 0 {
 				t.Fatalf("the repair ran a census: %+v", c)
 			}
@@ -73,6 +76,9 @@ func TestServerRepairFirstArticleLost(t *testing.T) {
 			}
 			t.Logf("repair read %d bytes of a %d-byte release", st.Result.Read, len(movie))
 			break
+		}
+		if !st.Finished && !st.Queued && st.Progress.Step == "" {
+			t.Fatalf("a running repair names no step: %+v", st)
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("repair stuck: %+v", st)

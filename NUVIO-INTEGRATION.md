@@ -158,9 +158,14 @@ its last repair did not fail) is not failed or filled. It answers HTTP 503 with
 `X-Usenet-Failure: repairing`, `X-Usenet-Repair: <key>` and `Retry-After`, and
 the session stays open; an open that finds such articles answers the same way.
 The open's answer names the key as `repair` when the release can be repaired.
-The app polls `GET /repairs/<key>` (`{"progress":{"stage","done","total"},
-"queued","finished","ok","error"}`, 404 when unknown) and reads, or opens, again
-once `finished` is true. After a repair that failed, reads fail or fill holes
+The app polls `GET /repairs/<key>` (`{"progress":{"stage","done","total",
+"step","read","articles","missing","errors","lastError"},"queued","finished",
+"ok","error"}`, 404 when unknown) and reads, or opens, again once `finished` is
+true. `step` says what the stage is doing (`connecting`, `index`, `layout`,
+`blocks`, `data`, `solving`, `fallback`); `read` is the bytes downloaded so
+far, and `articles`, `missing` and `errors` count article reads, all live;
+`lastError` is the kind of the last failed read (`timeout`, `connection`,
+`provider`, `other`), never its text. After a repair that failed, reads fail or fill holes
 as they would without waiting. The engine never holds a read open for a repair:
 players time out long before one finishes.
 

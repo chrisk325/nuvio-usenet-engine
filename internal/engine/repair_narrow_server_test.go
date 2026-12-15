@@ -51,8 +51,11 @@ func TestServerNarrowRepair(t *testing.T) {
 		t.Fatalf("open = %d, repair %q", resp.StatusCode, opened.Repair)
 	}
 	f.path, f.repair = opened.Path, opened.Repair
+	// The session's read-ahead can reach the lost article first, and the
+	// repair it starts can be done before this read: then the read is served.
 	resp, _ = f.get("bytes=" + itoa(13*part+7) + "-")
-	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("X-Usenet-Failure") != "repairing" {
+	repairing := resp.StatusCode == http.StatusServiceUnavailable && resp.Header.Get("X-Usenet-Failure") == "repairing"
+	if !repairing && resp.StatusCode != http.StatusPartialContent {
 		t.Fatalf("read in the lost article = %d %q", resp.StatusCode, resp.Header.Get("X-Usenet-Failure"))
 	}
 	deadline := time.Now().Add(20 * time.Second)

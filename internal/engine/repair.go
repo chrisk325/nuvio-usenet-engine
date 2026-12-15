@@ -37,12 +37,14 @@ import (
 	"hash/crc32"
 	"io"
 	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/javi11/nntppool/v4"
@@ -81,7 +83,32 @@ type RepairProgress struct {
 	Stage RepairStage `json:"stage"`
 	Done  int64       `json:"done"`
 	Total int64       `json:"total"`
+	// Step names what the stage is doing now, for diagnostics.
+	Step RepairStep `json:"step,omitempty"`
+	// Read is the bytes the repair has downloaded so far; Articles, Missing
+	// and Errors count its article reads: fetched, lost everywhere, and
+	// failed attempts. All of them live, between the stage's reports.
+	Read     int64 `json:"read"`
+	Articles int64 `json:"articles"`
+	Missing  int64 `json:"missing"`
+	Errors   int64 `json:"errors"`
+	// LastError is the kind of the last failed attempt: timeout,
+	// connection, provider or other. Never its text, which names hosts.
+	LastError string `json:"lastError,omitempty"`
 }
+
+// RepairStep is what a repair's stage is doing.
+type RepairStep string
+
+const (
+	RepairStepConnecting RepairStep = "connecting" // Waiting for the providers' connections.
+	RepairStepIndex      RepairStep = "index"      // Reading the PAR2 index.
+	RepairStepLayout     RepairStep = "layout"     // Placing the release's articles.
+	RepairStepBlocks     RepairStep = "blocks"     // Reading recovery blocks.
+	RepairStepData       RepairStep = "data"       // Reading the release's data.
+	RepairStepSolving    RepairStep = "solving"    // Solving and checking the lost slices.
+	RepairStepFallback   RepairStep = "fallback"   // Reading every byte, the narrow read given up.
+)
 
 type repairResult struct {
 	Articles int           `json:"articles"`
@@ -234,12 +261,58 @@ type repairJob struct {
 	read     atomic.Int64
 	// checked: the census has run.
 	checked bool
+
+	// Live counts for the progress, read by live.
+	fetched, missing, errors atomic.Int64
+	lastError                atomic.Pointer[string]
+	mu                       sync.Mutex
+	last                     RepairProgress
 }
 
 func (j *repairJob) report(stage RepairStage, done, total int64) {
+	j.mu.Lock()
+	j.last.Stage, j.last.Done, j.last.Total = stage, done, total
+	p := j.last
+	j.mu.Unlock()
 	if j.progress != nil {
-		j.progress(RepairProgress{stage, done, total})
+		j.progress(j.live(p))
 	}
+}
+
+// step says what the current stage is doing.
+func (j *repairJob) step(s RepairStep) {
+	j.mu.Lock()
+	j.last.Step = s
+	p := j.last
+	j.mu.Unlock()
+	if j.progress != nil {
+		j.progress(j.live(p))
+	}
+}
+
+// live is p with the job's counts as they are now.
+func (j *repairJob) live(p RepairProgress) RepairProgress {
+	p.Read, p.Articles, p.Missing, p.Errors = j.read.Load(), j.fetched.Load(), j.missing.Load(), j.errors.Load()
+	if e := j.lastError.Load(); e != nil {
+		p.LastError = *e
+	}
+	return p
+}
+
+// repairErrorKind names a failed attempt's kind without its text.
+func repairErrorKind(err error) string {
+	var timeout interface{ Timeout() bool }
+	var attempt *nntppool.AttemptTimeoutError
+	switch {
+	case errors.As(err, &attempt), errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout) && timeout.Timeout():
+		return "timeout"
+	case errors.Is(err, errProviderAuthentication), errors.Is(err, errProviderQuota):
+		return "provider"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, syscall.ECONNRESET),
+		errors.Is(err, syscall.ECONNREFUSED), errors.Is(err, net.ErrClosed):
+		return "connection"
+	}
+	return "other"
 }
 
 type repairFetched struct {
@@ -261,6 +334,7 @@ func (j *repairJob) get(ctx context.Context, id string) repairFetched {
 		switch {
 		case err == nil:
 			if body == nil || body.Encoding != nntppool.EncodingYEnc || (body.ExpectedCRC != 0 && !body.CRCValid) {
+				j.missing.Add(1)
 				return repairFetched{lost: true}
 			}
 			expected := body.YEnc.PartSize
@@ -268,12 +342,19 @@ func (j *repairJob) get(ctx context.Context, id string) repairFetched {
 				expected = body.YEnc.FileSize
 			}
 			if int64(len(body.Bytes)) != expected {
+				j.missing.Add(1)
 				return repairFetched{lost: true}
 			}
+			j.fetched.Add(1)
 			return repairFetched{data: body.Bytes, meta: body.YEnc}
 		case errors.Is(err, nntppool.ErrArticleNotFound), errors.Is(err, nntppool.ErrCRCMismatch), errors.Is(err, nntppool.ErrInvalidYEnc):
+			j.missing.Add(1)
 			return repairFetched{lost: true}
-		case errors.Is(err, errProviderAuthentication), errors.Is(err, errProviderQuota):
+		}
+		j.errors.Add(1)
+		kind := repairErrorKind(err)
+		j.lastError.Store(&kind)
+		if errors.Is(err, errProviderAuthentication) || errors.Is(err, errProviderQuota) {
 			return repairFetched{err: err}
 		}
 		last = err
@@ -506,6 +587,7 @@ func (j *repairJob) run(room int64, stagingDir string, key string, keep func(rep
 	}
 	name := func(i int) string { return rel.files[i].name }
 	j.report(RepairRecovery, 0, 0)
+	j.step(RepairStepIndex)
 	set, err := j.index(par2s)
 	if err != nil {
 		return nil, err
@@ -570,6 +652,7 @@ func (j *repairJob) run(room int64, stagingDir string, key string, keep func(rep
 	// Every byte is read, as if the narrow read had never been tried; holes it
 	// found are kept, guessed places are not. The census plans it from all the
 	// release has lost.
+	j.step(RepairStepFallback)
 	rb.unguess()
 	rb.recovery.sparse, rb.checkRows = false, false
 	if !j.checked {
@@ -778,9 +861,11 @@ func (rb *repairRebuild) passes(lost *repairLost, rows int, windows [][2]int64) 
 	for pass, window := range windows {
 		width := int(window[1] - window[0])
 		repair := newPar2Repair(rb.set.inputs(), width, rb.takeRows(rows, width))
+		rb.job.step(RepairStepBlocks)
 		if err := rb.recovery.fill(repair, window, pass == 0); err != nil {
 			return false, err
 		}
+		rb.job.step(RepairStepData)
 		if repair.started() < lost.count() {
 			return false, repairDamageError{lost.count(), repair.started()}
 		}
@@ -793,6 +878,7 @@ func (rb *repairRebuild) passes(lost *repairLost, rows int, windows [][2]int64) 
 			return false, nil
 		}
 		rb.job.report(RepairRebuilding, int64(pass), int64(len(windows)))
+		rb.job.step(RepairStepSolving)
 		order := lost.sorted()
 		var staged error
 		stage := func(n int, b []byte) {
@@ -983,6 +1069,7 @@ func (rb *repairRebuild) fold(repair *par2Repair, window [2]int64, pass, passes 
 // must be read instead.
 func (rb *repairRebuild) narrow(available int, room int64, keep func(repairedArticle) error) ([]string, int, error) {
 	rel, set := rb.job.rel, rb.set
+	rb.job.step(RepairStepLayout)
 	partLen, err := rb.guessLayout()
 	if err != nil {
 		return nil, 0, err
