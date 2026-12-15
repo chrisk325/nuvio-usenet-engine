@@ -121,6 +121,9 @@ type repairResult struct {
 
 var (
 	errRepairNoPar2   = errors.New("the release has no usable PAR2 set")
+	// errRepairPar2Gone: every PAR2 file of the release is missing from the
+	// providers too, as when the whole release was taken down.
+	errRepairPar2Gone = errors.New("the release's PAR2 files are missing from the providers too")
 	errRepairNoStore  = errors.New("the engine has no folder to keep repairs in")
 	errRepairMismatch = errors.New("a rebuilt slice failed its checksum")
 	errRepairStopped  = errors.New("stopped")
@@ -729,13 +732,23 @@ func (j *repairJob) index(par2s []int) (*par2Set, error) {
 		}
 		return j.rel.files[order[a]].wire < j.rel.files[order[b]].wire
 	})
+	if j.par2Gone(order) {
+		return nil, errRepairPar2Gone
+	}
 	for _, file := range order {
 		scanner := newPar2Scanner(math.MaxInt64)
 		var packets []byte
 		var through repairThrough
 		var set *par2Set
 		segs := allSegments(len(j.rel.files[file].ids))
+		lostFromStart := 0
 		err := j.articles(file, segs, func(seg int, data []byte) error {
+			// A file whose first articles are all lost is gone: the next one.
+			if data == nil && lostFromStart == seg {
+				if lostFromStart++; lostFromStart >= repairIndexProbe {
+					return errRepairEnough
+				}
+			}
 			b := through.bytes(j.rel, file, seg, data)
 			take := func(kind []byte, n int64) bool { return !isPar2Recovery(kind) && n <= par2IndexPacket }
 			scanner.push(b, take, func(_ []byte, _ int64, packet []byte) { packets = append(packets, packet...) })
@@ -753,6 +766,49 @@ func (j *repairJob) index(par2s []int) (*par2Set, error) {
 		}
 	}
 	return nil, errRepairNoPar2
+}
+
+// repairIndexProbe is how many articles at a PAR2 file's start, all lost,
+// have the index read give it up as gone.
+const repairIndexProbe = 8
+
+// par2Gone reports whether every one of the PAR2 files is missing from the
+// providers: each one's first article lost, and then each one's last. One
+// article of each is read, all at once, so a release taken down whole fails
+// in a moment instead of after every article of its PAR2 files.
+func (j *repairJob) par2Gone(files []int) bool {
+	lost := func(pick func(n int) int) bool {
+		var wg sync.WaitGroup
+		var alive atomic.Bool
+		sem := make(chan struct{}, max(j.window, 1))
+		for _, file := range files {
+			ids := j.rel.files[file].ids
+			if len(ids) == 0 {
+				continue
+			}
+			id := ids[pick(len(ids))]
+			wg.Add(1)
+			sem <- struct{}{}
+			go func() {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if alive.Load() {
+					return
+				}
+				// An error isn't a loss: only articles found lost everywhere count.
+				if r := j.get(j.ctx, id); !r.lost {
+					j.read.Add(int64(len(r.data)))
+					alive.Store(true)
+				}
+			}()
+		}
+		wg.Wait()
+		return !alive.Load()
+	}
+	if len(files) == 0 || j.ctx.Err() != nil {
+		return false
+	}
+	return lost(func(int) int { return 0 }) && lost(func(n int) int { return n - 1 }) && j.ctx.Err() == nil
 }
 
 func allSegments(n int) []int {
@@ -1500,7 +1556,14 @@ func (r *repairRecovery) readThrough(repair *par2Repair, window [2]int64) error 
 		var through repairThrough
 		var ends []int64
 		var at int64
+		lostFromStart := 0
 		err := j.articles(file, allSegments(len(j.rel.files[file].ids)), func(seg int, data []byte) error {
+			// A volume whose first articles are all lost is gone: the next one.
+			if data == nil && lostFromStart == seg {
+				if lostFromStart++; lostFromStart >= repairIndexProbe {
+					return errRepairEnough
+				}
+			}
 			b := through.bytes(j.rel, file, seg, data)
 			take := func(kind []byte, n int64) bool { return isPar2Recovery(kind) && n == packetLen }
 			scanner.push(b, take, func(_ []byte, offset int64, packet []byte) {

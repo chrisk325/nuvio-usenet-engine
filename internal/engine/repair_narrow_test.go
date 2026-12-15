@@ -527,3 +527,59 @@ func TestRepairReadsEverythingFirstArticlesLost(t *testing.T) {
 	}
 	fx.checkRebuilt(t, kept, lose)
 }
+
+// repairJobKnowing runs a repair as repairKnowing does, handing back its job.
+func (fx *narrowFixture) repairJobKnowing(t *testing.T, known map[string]bool) (*repairJob, map[string]repairedArticle, error) {
+	t.Helper()
+	rel, err := snapshotRelease(fx.files, known)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	job := &repairJob{ctx: ctx, fetch: clientFetcher{fx.pool}, rel: rel, window: repairWindow}
+	kept := map[string]repairedArticle{}
+	_, err = job.run(64<<20, t.TempDir(), "test", func(a repairedArticle) error { kept[a.id] = a; return nil })
+	return job, kept, err
+}
+
+// every is the ids of a posted file's articles, f-s0 to f-s(n-1), in the fixture's naming.
+func every(file, n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("f%d-s%d@test", file, i)
+	}
+	return out
+}
+
+// A release taken down whole lost its PAR2 files too: the repair says so in
+// a moment, reading one article of each, instead of asking for all of them.
+func TestRepairPar2GoneFailsFast(t *testing.T) {
+	const part, slice = 10_000, 200_000
+	lose := append([]string{"f0-s13@test"}, append(every(1, 200), every(2, 2000)...)...)
+	fx := newNarrowFixture(t, [][]int{evenSizes(6_000_000, part)}, slice, 6, lose)
+	job, kept, err := fx.repairJobKnowing(t, map[string]bool{"f0-s13@test": true})
+	if !errors.Is(err, errRepairPar2Gone) || len(kept) != 0 {
+		t.Fatalf("repair = %v, %d kept; want %v", err, len(kept), errRepairPar2Gone)
+	}
+	// Each of the two PAR2 files' first and last articles.
+	if n := job.missing.Load() + job.fetched.Load(); n > 4 {
+		t.Fatalf("read %d articles to find the PAR2 files gone", n)
+	}
+}
+
+// A release whose index file is gone still has its set in each volume: the
+// index read gives the gone file up after a few articles and reads a volume.
+func TestRepairIndexFileGone(t *testing.T) {
+	const part, slice = 10_000, 200_000
+	lose := append([]string{"f0-s13@test"}, every(1, 200)...)
+	fx := newNarrowFixture(t, [][]int{evenSizes(6_000_000, part)}, slice, 6, lose)
+	job, kept, err := fx.repairJobKnowing(t, map[string]bool{"f0-s13@test": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.checkRebuilt(t, kept, map[string][2]int{"f0-s13@test": {0, 13}})
+	if n := job.missing.Load(); n > 1+1+repairIndexProbe {
+		t.Fatalf("%d articles found lost; the gone index file should cost at most %d", n, 1+repairIndexProbe)
+	}
+}
