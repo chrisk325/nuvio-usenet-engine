@@ -120,7 +120,7 @@ type repairResult struct {
 }
 
 var (
-	errRepairNoPar2   = errors.New("the release has no usable PAR2 set")
+	errRepairNoPar2 = errors.New("the release has no usable PAR2 set")
 	// errRepairPar2Gone: every PAR2 file of the release is missing from the
 	// providers too, as when the whole release was taken down.
 	errRepairPar2Gone = errors.New("the release's PAR2 files are missing from the providers too")
