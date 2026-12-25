@@ -50,11 +50,17 @@ func allowedAddress(ip netip.Addr, allowPrivate bool) bool {
 }
 
 func guardedDial(allowPrivate bool) func(context.Context, string, string) (net.Conn, error) {
+	return guardedDialSized(allowPrivate, 0)
+}
+
+// guardedDialSized is guardedDial with a fixed socket receive buffer; 0 leaves
+// the system's sizing.
+func guardedDialSized(allowPrivate bool, receive int) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		// ControlContext receives the resolved numeric address immediately before
 		// connect. This preserves Happy Eyeballs without a second DNS lookup.
 		dialer := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second,
-			ControlContext: func(_ context.Context, _, target string, _ syscall.RawConn) error {
+			ControlContext: func(_ context.Context, _, target string, raw syscall.RawConn) error {
 				host, _, err := net.SplitHostPort(target)
 				if err != nil {
 					return errPrivateNetwork
@@ -63,6 +69,7 @@ func guardedDial(allowPrivate bool) func(context.Context, string, string) (net.C
 				if err != nil || !allowedAddress(ip, allowPrivate) {
 					return errPrivateNetwork
 				}
+				setReceiveBuffer(raw, receive)
 				return nil
 			},
 		}
@@ -70,11 +77,11 @@ func guardedDial(allowPrivate bool) func(context.Context, string, string) (net.C
 	}
 }
 
-func providerDial(host string, config *tls.Config, allowPrivate bool) func(context.Context) (net.Conn, error) {
+func providerDial(host string, config *tls.Config, allowPrivate bool, receive int) func(context.Context) (net.Conn, error) {
 	return func(ctx context.Context) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		conn, err := guardedDial(allowPrivate)(ctx, "tcp", host)
+		conn, err := guardedDialSized(allowPrivate, receive)(ctx, "tcp", host)
 		if err != nil || config == nil {
 			return conn, err
 		}

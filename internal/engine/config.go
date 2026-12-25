@@ -202,6 +202,14 @@ func ProvidersWithPriorities(servers []string, cfg Config, roots *x509.CertPool)
 	if cfg.ReadAhead == 0 {
 		prewarm = max(prewarm, min(slices.Max(shares), maxAutoReadAhead))
 	}
+	// Backups only take failover, so the preferred providers' sockets share the budget.
+	streaming := 0
+	for i, share := range shares {
+		if priorities[i] == preferred {
+			streaming += share
+		}
+	}
+	receive := receiveBuffer(streaming)
 	ps := make([]nntppool.Provider, 0, len(servers))
 	total := 0
 	for i, u := range urls {
@@ -233,7 +241,7 @@ func ProvidersWithPriorities(servers []string, cfg Config, roots *x509.CertPool)
 		if u.Scheme == "nntps" {
 			p.TLSConfig = &tls.Config{ServerName: u.Hostname(), RootCAs: roots, MinVersion: tls.VersionTLS12, ClientSessionCache: tls.NewLRUClientSessionCache(connections)}
 		}
-		p.Factory = providerDial(p.Host, p.TLSConfig, cfg.AllowPrivateNetwork)
+		p.Factory = providerDial(p.Host, p.TLSConfig, cfg.AllowPrivateNetwork, receive)
 		ps = append(ps, p)
 		total += connections
 		if total > 4096 {

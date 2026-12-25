@@ -203,6 +203,12 @@ preparation failure and budget exhaustion are retained for the error message.
   Partial transfers replay into the same slab,
   verify the published prefix and append only new bytes. Late callbacks from
   abandoned attempts are sealed off before reuse.
+* On Android each provider socket has a fixed kernel receive buffer: an equal
+  share of 8 MiB over the preferred providers' connections, between 64 KiB and
+  1 MiB. The system would otherwise grow every socket to several MiB, outside
+  the engine's memory limit, and a large account could flood a TV's Wi-Fi
+  driver. Sockets keep the system's sizing where it would grant too little for
+  a fast link (under 3 MiB in total).
 * NNTP `BODY` commands are pipelined on persistent connections. Demand uses the
   priority lane and prefers idle connections. Large abandoned bodies close their
   connection rather than draining irrelevant megabytes. Pool replay ordering
