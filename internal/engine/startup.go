@@ -219,12 +219,13 @@ func (p *startupPins) close() {
 	}
 }
 
+// slabSize is the buffer an article of size bytes gets: whole 64 KiB units. A
+// release's articles share one size, so their slabs are reused as they are.
+// Powers of two put an ordinary 700 KiB article in 1 MiB and wasted a third of
+// the memory that bounds the read-ahead window.
 func slabSize(size int64) int64 {
-	n := int64(64 << 10)
-	for n < size && n < maxArticleBytes {
-		n *= 2
-	}
-	return n
+	const unit = 64 << 10
+	return min(max(size+unit-1, unit)/unit*unit, maxArticleBytes)
 }
 
 func (p *startupPins) at(ctx context.Context, c *Content, off int64) (*article, extent, segment, error) {

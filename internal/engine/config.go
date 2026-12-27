@@ -111,8 +111,8 @@ func (t Tuning) FitConnections(cfg Config, connections int, memoryCap int64) Tun
 	if cfg.ReadAhead == 0 && connections*autoWindowPerConnection > t.ReadAhead {
 		t.ReadAhead = min(connections*autoWindowPerConnection, maxAutoReadAhead)
 	}
-	// Articles are normally under 1 MiB, but allocate power-of-two slabs:
-	// budget 1 MiB each and keep readAheadLimit's half share for one window.
+	// Articles are normally under 1 MiB: budget 1 MiB each, twice over, so one
+	// window fits readAheadLimit's share with room for demand reads.
 	want := int64(t.ReadAhead) << 20 * 2
 	if want > t.CacheBytes {
 		if memoryCap > 0 {
@@ -218,6 +218,11 @@ func ProvidersWithPriorities(servers []string, cfg Config, roots *x509.CertPool)
 			MinConnections: min(connections, prewarm+1),
 			SkipPing:       true, IdleTimeout: 45 * time.Second, StallTimeout: 12 * time.Second,
 			AbortDrainBytes: 1 << 20,
+			// "Too many connections" is usually the previous session's sockets, which
+			// the provider still counts for a few seconds after an episode or source
+			// change. The default held the new session to the few connections it
+			// had by then for 30 s.
+			ThrottleRestore: 10 * time.Second,
 		}
 		if priorities[i] > preferred {
 			// Lower-priority providers only serve failover; do not hold idle sockets.
