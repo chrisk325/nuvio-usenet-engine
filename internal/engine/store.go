@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/javi11/nntppool/v4"
@@ -47,10 +48,16 @@ type article struct {
 	lru         *list.Element
 	reserved    int64
 	speculative bool
-	// unreserved marks a running fetch counted in Store.pending: its slab
+	// unreserved marks a running fetch counted in Store.pendingBytes: its slab
 	// is not reserved yet because the yEnc header has not arrived.
 	unreserved bool  // protected by Store.mu
+	expect     int64 // slab an unreserved fetch is counted as; protected by Store.mu
 	doneAt     int64 // UnixNano when the fetch finished; protected by mu
+	// The running attempt, for restartIfSlow; all protected by mu.
+	attemptAt     time.Time
+	attemptCancel context.CancelFunc // ends only this attempt; nil between attempts
+	restarts      int                // attempts given up as too slow
+	watched       bool               // a reader has waited, so restartIfSlow is running
 }
 
 type Store struct {
@@ -65,8 +72,9 @@ type Store struct {
 	lru                    list.List
 	free                   map[int][][]byte
 	allocated, used, limit int64
-	lruBytes               int64 // slabs held by idle, evictable LRU history
-	pending                int   // running fetches whose slab is not reserved yet
+	lruBytes               int64        // slabs held by idle, evictable LRU history
+	pendingBytes           int64        // slabs running fetches have not reserved yet, as expected
+	typicalFetch           atomic.Int64 // moving average of a whole fetch, in ns; 0 until one finished
 	active, peak           int
 	closed                 bool
 	wg                     sync.WaitGroup
@@ -121,14 +129,15 @@ func NewStore(ctx context.Context, client bodyClient, limit int64) *Store {
 	return s
 }
 
-// readAheadLimit is one reader's estimated window: two of them, at a RAR
-// boundary, fit the speculative allowance. The store is sized to the window it
-// must carry (see Tuning.FitConnections), so no fixed cap applies here; one
-// would hold a many-connection account to a fraction of its bandwidth.
-func (s *Store) readAheadLimit() int64 { return s.limit / 2 }
+// readAheadLimit is one reader's estimated window. The store is sized to the
+// window it must carry (see Tuning.FitConnections), so no fixed cap applies
+// here; one would hold a many-connection account to a fraction of its
+// bandwidth. The rest of the speculative allowance covers rounding to slabs;
+// speculativeRoomLocked still refuses what does not fit.
+func (s *Store) readAheadLimit() int64 { return s.limit * 5 / 8 }
 
 // typicalSlab is what a fetch whose size is not known yet is assumed to
-// reserve: an ordinary ~750 KiB article in its power-of-two slab.
+// reserve: an ordinary ~750 KiB article, with room to spare.
 const typicalSlab = 1 << 20
 
 // speculativeRoomLocked reports whether one more read-ahead article fits the
@@ -139,8 +148,7 @@ const typicalSlab = 1 << 20
 // on demand, a full round trip each time the player reached it. Idle LRU
 // history does not count; allocation evicts it first.
 func (s *Store) speculativeRoomLocked(slab int64) bool {
-	committed := s.used - s.lruBytes + int64(s.pending)*typicalSlab
-	return committed+max(slab, typicalSlab/2) <= s.limit*3/4
+	return s.used-s.lruBytes+s.pendingBytes+slab <= s.limit*3/4
 }
 
 func (s *Store) pushLRULocked(a *article) {
@@ -159,7 +167,7 @@ func (s *Store) removeLRULocked(a *article) {
 func (s *Store) settleLocked(a *article) {
 	if a.unreserved {
 		a.unreserved = false
-		s.pending--
+		s.pendingBytes -= a.expect
 	}
 }
 
@@ -205,12 +213,13 @@ func (s *Store) acquireSized(id string, speculative bool, slab int64) *article {
 	}
 	// Bound pending work as well as buffers. Speculation leaves room for
 	// concurrent demand readers and may be skipped under memory pressure.
-	if speculative && (s.active >= int(s.limit/(1<<20))*3/4 || !s.speculativeRoomLocked(slab)) {
+	slab = max(slab, typicalSlab/2)
+	if speculative && (s.active >= int(s.limit/(typicalSlab/2))*3/4 || !s.speculativeRoomLocked(slab)) {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
-	a := &article{ctx: ctx, cancel: cancel, store: s, id: id, refs: 1, speculative: speculative, unreserved: true}
-	s.pending++
+	a := &article{ctx: ctx, cancel: cancel, store: s, id: id, refs: 1, speculative: speculative, unreserved: true, expect: slab}
+	s.pendingBytes += slab
 	a.cond = sync.NewCond(&a.mu)
 	s.entries[id] = a
 	s.stats.Downloads++
@@ -301,10 +310,7 @@ func (s *Store) allocate(a *article, size int64) error {
 	if size <= 0 || size > maxArticleBytes {
 		return fmt.Errorf("%w: unsupported article size (maximum 16 MiB)", errInvalidArticle)
 	}
-	n := 64 << 10
-	for int64(n) < size {
-		n *= 2
-	}
+	n := int(slabSize(size))
 	s.mu.Lock()
 	stop := context.AfterFunc(a.ctx, func() { s.mu.Lock(); s.cond.Broadcast(); s.mu.Unlock() })
 	defer stop()
@@ -342,10 +348,18 @@ func (s *Store) allocate(a *article, size int64) error {
 	} else {
 		// Free differently sized idle slabs before allocating. allocated includes
 		// both cached and pooled buffers; it never exceeds the configured budget.
+		// Only as many as needed: a volume's short last article must not throw
+		// away every slab the ordinary ones are about to reuse.
 		for k, bufs := range s.free {
-			if s.allocated+int64(n) > s.limit {
-				s.allocated -= int64(k * len(bufs))
+			for len(bufs) > 0 && s.allocated+int64(n) > s.limit {
+				bufs[len(bufs)-1] = nil
+				bufs = bufs[:len(bufs)-1]
+				s.allocated -= int64(k)
+			}
+			if len(bufs) == 0 {
 				delete(s.free, k)
+			} else {
+				s.free[k] = bufs
 			}
 		}
 		a.data = make([]byte, n)
@@ -384,24 +398,39 @@ func (s *Store) fetch(a *article, speculative bool) {
 	// The pool cannot replay a partially written io.Writer. Our shared slab can:
 	// compare the published prefix and append only new bytes. This also recovers
 	// live neighbours when a seek cancels a pipelined body on their connection.
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < 3; {
+		attemptCtx, cancelAttempt := context.WithCancel(a.ctx)
+		started := time.Now()
 		a.mu.Lock()
 		a.written = 0
+		a.attemptAt = started
+		a.attemptCancel = cancelAttempt
+		restarts := a.restarts
 		a.mu.Unlock()
 		writer := &attemptWriter{active: true, article: a, onMeta: metaFn}
-		if speculative {
-			b, err = s.client.BodyStream(a.ctx, a.id, writer, writer.metadata)
+		// A restarted read-ahead article has a reader waiting on it.
+		if speculative && restarts == 0 {
+			b, err = s.client.BodyStream(attemptCtx, a.id, writer, writer.metadata)
 		} else {
-			b, err = s.client.BodyStreamPriority(a.ctx, a.id, writer, writer.metadata)
+			b, err = s.client.BodyStreamPriority(attemptCtx, a.id, writer, writer.metadata)
 		}
 		writer.seal()
+		cancelAttempt()
 		a.mu.Lock()
+		a.attemptCancel = nil
+		restarted := a.restarts != restarts
 		// The pool already handles provider fallback for missing articles.
 		// Replaying its terminal miss only repeats the same lookup.
 		permanent := a.err != nil || permanentStreamFailure(err) != ""
 		a.mu.Unlock()
+		if err == nil {
+			s.noteFetch(time.Since(started))
+		}
 		if err == nil || a.ctx.Err() != nil || permanent {
 			break
+		}
+		if !restarted {
+			attempt++ // A restart is no failure of the article, and has its own bound.
 		}
 	}
 	a.mu.Lock()
@@ -447,6 +476,65 @@ func (s *Store) fetch(a *article, speculative bool) {
 	}
 	s.cond.Broadcast()
 	s.mu.Unlock()
+}
+
+// Reads are in order, so one connection that crawls holds back a whole window:
+// everything after its article is downloaded and waits, every other connection
+// goes idle, and the player's buffer drains. The pool only gives up on a
+// connection that sends nothing at all, so an article a reader is waiting for
+// that arrives far slower than its neighbours did is asked for again, on the
+// priority lane. The bytes already published stay; the new attempt continues
+// past them.
+const (
+	slowFetchMin     = 1500 * time.Millisecond // never give an attempt less than this
+	slowFetchRecheck = 500 * time.Millisecond
+	maxSlowRestarts  = 2
+)
+
+// noteFetch learns what a whole fetch normally takes, queueing included. On a
+// saturated link every fetch is slow and so is the average: none is restarted.
+func (s *Store) noteFetch(took time.Duration) {
+	old := s.typicalFetch.Load()
+	if old == 0 {
+		s.typicalFetch.Store(int64(took))
+		return
+	}
+	s.typicalFetch.Store(old + (int64(took)-old)/8) // A lost concurrent update is harmless.
+}
+
+// tooSlowLocked reports whether the running attempt should be given up: it had
+// twice the usual time, and what is left would take longer than a new attempt.
+// One that has sent nothing yet is the pool's to time out.
+func (a *article) tooSlowLocked(now time.Time) bool {
+	typical := time.Duration(a.store.typicalFetch.Load())
+	if typical == 0 || a.attemptCancel == nil || a.written == 0 {
+		return false
+	}
+	elapsed := now.Sub(a.attemptAt)
+	if elapsed < max(slowFetchMin, 2*typical) {
+		return false
+	}
+	expected := a.meta.PartSize
+	if expected == 0 {
+		expected = a.meta.FileSize
+	}
+	left := float64(expected-int64(a.written)) / float64(a.written) * float64(elapsed)
+	return left > float64(max(typical, slowFetchRecheck))
+}
+
+// restartIfSlow runs from a reader's first wait until the article is done.
+func (a *article) restartIfSlow() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.done || a.err != nil || a.ctx.Err() != nil || a.restarts >= maxSlowRestarts {
+		return
+	}
+	if a.tooSlowLocked(time.Now()) {
+		a.restarts++
+		a.attemptCancel()
+		a.attemptCancel = nil
+	}
+	time.AfterFunc(slowFetchRecheck, a.restartIfSlow)
 }
 
 func (a *article) Write(p []byte) (int, error) {
@@ -525,6 +613,10 @@ func (a *article) readAt(ctx context.Context, p []byte, off int64) (int, error) 
 		return !a.done && a.err == nil && (int64(a.ready) <= off || off+int64(len(p)) >= expected)
 	}
 	if wait() {
+		if !a.watched {
+			a.watched = true
+			time.AfterFunc(slowFetchRecheck, a.restartIfSlow)
+		}
 		stop := context.AfterFunc(ctx, func() { a.mu.Lock(); a.cond.Broadcast(); a.mu.Unlock() })
 		defer stop()
 	}
