@@ -10,11 +10,12 @@ Dependencies and adaptations:
 
 | Source | Version | Use / local changes |
 | --- | --- | --- |
-| javi11/nntppool | v4.23.0, MIT | Vendored pipelined NNTP pool. Commit buffered replies before writing decoded bytes; suppress callbacks for abandoned attempts; join the reader before reusing a connection's slab. Regression test included. |
+| javi11/nntppool | v4.23.0, MIT | Vendored pipelined NNTP pool. Commit buffered replies before writing decoded bytes; suppress callbacks for abandoned attempts; decode straight into the memory of a writer that offers it; join the reader before reusing a connection's slab. Regression test included. |
 | javi11/nzbparser | v0.5.5, MIT | Subject parsing; XML handling adapted to decode one NZB file at a time and preserve addon file indices. |
 | javi11/rardecode | v2.2.4, BSD | RAR4/RAR5 header fields, stored-data extent mapping, header/file encryption records and the RAR4/RAR5 AES key schedules adapted from archive15.go, archive50.go and archive_info.go. No decompression code is included in the engine. |
 | mnightingale/rapidyenc | 7aafef1eaf1c, MIT | Chunked yEnc wrapper. Android link targets added; upstream desktop archives retained for host tests. |
 | animetosho/rapidyenc | 480bd7b5896f8b3edecc721d23f1384d767ffe2f, public domain / CC0 | Native SIMD kernels compiled from source for every APK ABI. CRC component disabled; Go CRC32 validates articles. |
+| google/boringssl | 0.20261208.0 (`c7106ddc0d6b65b3bfbc82513f521ab7f53dbe94`), Apache-2.0 | AES, GHASH, ChaCha20 and Poly1305 assembly for 32-bit ARM (`internal/nativetls`), unmodified but for file names; its Poly1305 driver as C. Only the armeabi-v7a binary contains it. |
 | dlclark/regexp2 | v2.7.2, MIT | ECMAScript addon file selectors, with bounded matching time, backtracking stack and retained filename buffers. |
 | javi11/sevenzip | ca961b7f1239 (fork of bodgit/sevenzip), BSD | 7z directory parsing only, including LZMA-compressed and AES-encrypted headers. Entry payloads are mapped and AES-decrypted by the engine, never extracted through the library. Linked dependencies: andybalholm/brotli (MIT), bodgit/plumbing and bodgit/windows (BSD), hashicorp/golang-lru (MPL-2.0), klauspost/compress (BSD), pierrec/lz4 (BSD), spf13/afero (Apache-2.0), ulikunitz/xz (BSD), go4.org (Apache-2.0). |
 
@@ -26,7 +27,8 @@ PAR2 repair (`internal/engine/gf16.go`, `par2_set.go`, `par2_repair.go`,
 under the GNU Affero General Public License version 3. Those files remain under
 the AGPL-3.0; GPL-3.0 section 13 permits combining them with this GPL-3.0
 engine, and the combination carries the AGPL's terms for those parts. Local
-changes: a portable table kernel replaces the SIMD kernels; holes whose place in
+changes: a portable table kernel, and on ARM a NEON one written for this engine
+(`internal/gf16neon`), replace the SIMD kernels; holes whose place in
 their file isn't known yet are planned for from their posted size and placed by
 the first pass, which runs again if one turns out to lie in a slice it already
 folded; rebuilt articles are kept in their own folder beside the NZB cache and

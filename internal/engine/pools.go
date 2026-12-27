@@ -242,6 +242,19 @@ func (w *providerWriter) Write(b []byte) (int, error) {
 	w.committed = true
 	return w.w.Write(b)
 }
+
+// WriteYEnc is Write for data still to be decoded. An article takes none before
+// its metadata, which has committed this client already.
+func (w *providerWriter) WriteYEnc(chunk *nntppool.YEncChunk) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.sealed {
+		return
+	}
+	if direct, ok := w.w.(nntppool.YEncWriter); ok {
+		direct.WriteYEnc(chunk)
+	}
+}
 func (w *providerWriter) metadata(m nntppool.YEncMeta) {
 	w.mu.Lock()
 	defer w.mu.Unlock()

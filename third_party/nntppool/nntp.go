@@ -1253,7 +1253,8 @@ type streamFeeder interface {
 }
 
 type writerRef struct {
-	w io.Writer
+	w     io.Writer
+	chunk YEncChunk // what w is offered to decode, when it is a YEncWriter
 }
 
 func (wr *writerRef) Write(p []byte) (int, error) {

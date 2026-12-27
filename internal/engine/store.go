@@ -113,6 +113,15 @@ func (w *attemptWriter) Write(p []byte) (int, error) {
 	}
 	return w.article.Write(p)
 }
+
+// WriteYEnc is Write for data still to be decoded.
+func (w *attemptWriter) WriteYEnc(chunk *nntppool.YEncChunk) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.active {
+		w.article.WriteYEnc(chunk)
+	}
+}
 func (w *attemptWriter) metadata(m nntppool.YEncMeta) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -569,6 +578,35 @@ func (a *article) Write(p []byte) (int, error) {
 	a.ready = max(a.ready, a.written)
 	a.cond.Broadcast()
 	return n, nil
+}
+
+// WriteYEnc decodes the next of the body into the slab itself, which saves
+// copying it there. Whatever Write would do more than copy, it leaves to Write:
+// dropping what nobody wants any more, comparing what a retry sends again, and
+// the last piece, whose encoded bytes may not fit though the decoded ones do.
+func (a *article) WriteYEnc(chunk *nntppool.YEncChunk) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.done || a.err != nil || a.ctx.Err() != nil || a.written != a.ready || len(a.data)-a.written < chunk.Len() {
+		return
+	}
+	expected := a.meta.PartSize
+	if expected == 0 {
+		expected = a.meta.FileSize
+	}
+	// Readers see only what is before ready, so bytes past it may be anything.
+	n := chunk.DecodeInto(a.data[a.written:])
+	if n == 0 {
+		return
+	}
+	if int64(n) > expected-int64(a.written) {
+		a.err = fmt.Errorf("%w: yEnc payload exceeds announced part size", errInvalidArticle)
+		a.cond.Broadcast()
+		return
+	}
+	a.written += n
+	a.ready = a.written
+	a.cond.Broadcast()
 }
 
 // awaitingHeader reports whether metadata would still wait for the yEnc header.

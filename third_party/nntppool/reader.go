@@ -275,6 +275,64 @@ func isMultiline(code int) bool {
 	return code == nntpBody || code == nntpArtiicle || code == nntpHead || code == nntpCapabilities
 }
 
+// YEncWriter is a body writer that can have yEnc data decoded straight into
+// memory of its own, instead of being given a copy of what the read buffer was
+// decoded to.
+type YEncWriter interface {
+	io.Writer
+	// WriteYEnc decodes chunk with DecodeInto, or returns without calling it to
+	// have the data decoded and passed to Write as usual. It must not keep chunk.
+	WriteYEnc(chunk *YEncChunk)
+}
+
+// YEncChunk is a run of encoded bytes off the wire.
+type YEncChunk struct {
+	src                []byte
+	state              rapidyenc.State
+	crc                uint32
+	produced, consumed int
+	end                rapidyenc.End
+	decoded            bool
+}
+
+// Len is the most bytes the chunk can decode to, and the least DecodeInto takes.
+func (c *YEncChunk) Len() int { return len(c.src) }
+
+// DecodeInto decodes the chunk to the start of dst and returns how many bytes
+// that gave. The rest of dst's first Len bytes may be overwritten too. It works
+// once, on a dst of Len bytes or more apart from the wire's buffer, and does
+// nothing otherwise.
+func (c *YEncChunk) DecodeInto(dst []byte) int {
+	if c.decoded || len(dst) < len(c.src) {
+		return 0
+	}
+	c.decoded = true
+	c.produced, c.consumed, c.end, _ = rapidyenc.DecodeIncremental(dst, c.src, &c.state)
+	c.crc = crc32.Update(c.crc, crc32.IEEETable, dst[:c.produced])
+	return c.produced
+}
+
+// decodeToWriter offers buf to a YEncWriter; nil when it wasn't decoded, and
+// nothing has changed.
+func decodeToWriter(out io.Writer, buf []byte, state rapidyenc.State, crc uint32) *YEncChunk {
+	ref, ok := out.(*writerRef)
+	if !ok {
+		return nil
+	}
+	w, ok := ref.w.(YEncWriter)
+	if !ok {
+		return nil
+	}
+	chunk := &ref.chunk // One per response, rather than an allocation per read.
+	*chunk = YEncChunk{src: buf, state: state, crc: crc}
+	w.WriteYEnc(chunk)
+	chunk.src = nil
+	if !chunk.decoded {
+		return nil
+	}
+	return chunk
+}
+
 func (r *NNTPResponse) decodeYenc(buf []byte, out io.Writer) (n int64, err error) {
 	if len(buf) == 0 {
 		return 0, nil
@@ -283,9 +341,12 @@ func (r *NNTPResponse) decodeYenc(buf []byte, out io.Writer) (n int64, err error
 	var produced, consumed int
 	var end rapidyenc.End
 
-	produced, consumed, end, _ = rapidyenc.DecodeIncremental(buf, buf, &r.State)
-
-	if produced > 0 {
+	if chunk := decodeToWriter(out, buf, r.State, r.CRC); chunk != nil {
+		// Decoded once, straight to where it is kept: buf is as it was.
+		produced, consumed, end = chunk.produced, chunk.consumed, chunk.end
+		r.State, r.CRC = chunk.state, chunk.crc
+		r.BytesDecoded += produced
+	} else if produced, consumed, end, _ = rapidyenc.DecodeIncremental(buf, buf, &r.State); produced > 0 {
 		r.CRC = crc32.Update(r.CRC, crc32.IEEETable, buf[:produced])
 		r.BytesDecoded += produced
 		if _, werr := out.Write(buf[:produced]); werr != nil {

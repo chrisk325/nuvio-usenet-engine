@@ -45,7 +45,7 @@ val buildTasks = abis.map { (abi, target) ->
 
         if (buildFromSource) {
             inputs.files(fileTree(nativeRoot) {
-                include("**/*.go", "**/*.mod", "**/*.sum", "**/*.cc", "**/*.h", "**/CMakeLists.txt")
+                include("**/*.go", "**/*.mod", "**/*.sum", "**/*.cc", "**/*.c", "**/*.S", "**/*.h", "**/CMakeLists.txt")
                 exclude("build/**", "**/*_test.go", "prebuilt/**")
             })
             inputs.file(File(nativeRoot, "android.gradle.kts"))

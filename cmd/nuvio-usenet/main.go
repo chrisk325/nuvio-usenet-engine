@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/NuvioMedia/nuvio-usenet-engine/internal/engine"
+	"github.com/NuvioMedia/nuvio-usenet-engine/internal/nativetls"
 )
 
 // Bootstrap and ownership travel over stdin, never argv, environment or disk.
@@ -48,6 +49,7 @@ func run() error {
 		limit = 512
 	}
 	debug.SetMemoryLimit(limit << 20)
+	nativetls.Enable()
 	roots, _ := x509.SystemCertPool()
 	if roots == nil {
 		roots = x509.NewCertPool()
