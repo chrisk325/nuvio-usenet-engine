@@ -25,25 +25,40 @@ RUNTIME_TIME_PATCH = """\t// Android 8.0-10 app seccomp filters kill the process
 """
 
 
-def android_time32_goroot(go, workdir):
-    """Return a GOROOT copy whose 32-bit Android runtime uses the time32 syscalls.
+# Files the 32-bit ARM build adds to the standard library: the hook through which
+# internal/nativetls gives crypto/tls its record ciphers.
+GOROOT_ADDITIONS = ROOT / "scripts" / "_goroot"
+
+
+def android_goroot(go, workdir):
+    """Return a GOROOT copy with this engine's two changes for 32-bit Android.
 
     Go chooses futex_time64 and timer_settime64 from the kernel version alone,
     so a 32-bit app on Android 8.0-10 with a kernel >= 5.1 (Fire OS 7 on a 5.4
     kernel, for example) is killed by SIGSYS before the sidecar starts. The
-    patched file is only compiled for 32-bit targets, so 64-bit binaries are
-    unchanged. Returns None when the toolchain already handles Android.
+    patched runtime uses the time32 syscalls; a toolchain that already handles
+    Android is left as it is.
+
+    crypto/tls has no assembly for its record ciphers on 32-bit ARM and no way
+    to provide any, so GOROOT_ADDITIONS adds one.
+
+    Both files are only compiled for 32-bit targets, so 64-bit binaries are
+    unchanged.
     """
     source = Path(subprocess.check_output([go, "env", "GOROOT"], text=True).strip())
     text = (source / RUNTIME_TIME_FILE).read_text()
     if text.count(RUNTIME_TIME_ANCHOR) != 1:
         raise RuntimeError(f"{source / RUNTIME_TIME_FILE} changed; review the Android time32 runtime patch")
     body = text.split(RUNTIME_TIME_ANCHOR, 1)[1].split("\n}\n", 1)[0]
-    if 'GOOS == "android"' in body:
-        return None
     goroot = workdir / "go"
     shutil.copytree(source, goroot, symlinks=True)
-    (goroot / RUNTIME_TIME_FILE).write_text(text.replace(RUNTIME_TIME_ANCHOR, RUNTIME_TIME_ANCHOR + RUNTIME_TIME_PATCH))
+    if 'GOOS == "android"' not in body:
+        (goroot / RUNTIME_TIME_FILE).write_text(text.replace(RUNTIME_TIME_ANCHOR, RUNTIME_TIME_ANCHOR + RUNTIME_TIME_PATCH))
+    for addition in sorted(GOROOT_ADDITIONS.rglob("*.go")):
+        target = goroot / addition.relative_to(GOROOT_ADDITIONS)
+        if target.exists():
+            raise RuntimeError(f"The Go toolchain already has {target.relative_to(goroot)}")
+        shutil.copyfile(addition, target)
     return goroot
 
 
@@ -62,8 +77,8 @@ def main():
     outputs = []
     workdir = Path(tempfile.mkdtemp(prefix="nuvio-usenet-go-"))
     try:
-        goroot = android_time32_goroot(args.go, workdir)
-        go = str(goroot / "bin" / ("go.exe" if os.name == "nt" else "go")) if goroot else args.go
+        goroot = android_goroot(args.go, workdir)
+        go = str(goroot / "bin" / ("go.exe" if os.name == "nt" else "go"))
         for abi, (arch, target) in zip(ABIS, TARGETS):
             build = ROOT / "build" / "prebuilt" / abi
             subprocess.run([args.cmake, "-S", str(ROOT / "third_party" / "rapidyenc-native"), "-B", str(build),
@@ -73,16 +88,16 @@ def main():
             subprocess.run([args.cmake, "--build", str(build), "--target", "rapidyenc_static", "-j", "4"], check=True)
             shutil.copyfile(build / "rapidyenc_static" / "librapidyenc.a",
                             ROOT / "third_party" / "rapidyenc" / f"librapidyenc_android_{arch}.a")
-            env = dict(os.environ, GOOS="android", GOARCH=arch, CGO_ENABLED="1", GOTOOLCHAIN="local",
+            env = dict(os.environ, GOOS="android", GOARCH=arch, CGO_ENABLED="1", GOTOOLCHAIN="local", GOROOT=str(goroot),
                        CC=str(toolchain / f"{target}24-clang{suffix}"), CXX=str(toolchain / f"{target}24-clang++{suffix}"))
-            if goroot:
-                env["GOROOT"] = str(goroot)
+            tags = []
             if arch == "arm":
                 env["GOARM"] = "7"
+                tags = ["-tags=nuvio_native_tls"]
             output = build / "libnuvio_usenet.so"
             # CGO action IDs include toolchain paths; omit the Go build ID so
             # identical code has identical release checksums across build hosts.
-            subprocess.run([go, "build", "-trimpath", "-buildvcs=false", "-buildmode=pie",
+            subprocess.run([go, "build", "-trimpath", "-buildvcs=false", "-buildmode=pie", *tags,
                             "-ldflags=-s -w -buildid= -extldflags=-Wl,-z,max-page-size=16384", "-o", str(output), "./cmd/nuvio-usenet"],
                            cwd=ROOT, env=env, check=True)
             outputs.append((abi, output))

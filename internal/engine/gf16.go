@@ -7,11 +7,14 @@ package engine
 // Ported from AIOStreams' engine (crates/gf16, AGPL-3.0; see NOTICE.md). The
 // SIMD kernels there are replaced by a portable kernel: each coefficient gets
 // two 256-entry tables, so a 16-bit word costs two lookups, four words at a
-// time through 64-bit loads.
+// time through 64-bit loads. On ARM a NEON kernel (internal/gf16neon) takes all
+// but short runs.
 
 import (
 	"encoding/binary"
 	"sync"
+
+	"github.com/NuvioMedia/nuvio-usenet-engine/internal/gf16neon"
 )
 
 // gfBlock is the unit rows are sized in, kept from the original so windows are
@@ -80,7 +83,11 @@ func (f *gfField) constants(n int) []uint16 {
 type gfCoef struct {
 	c      uint16
 	lo, hi [256]uint16
+	neon   *gf16neon.Tables // nil without NEON
 }
+
+// neonMinBytes is the shortest run worth the call into C.
+const neonMinBytes = 256
 
 func newCoef(c uint16) *gfCoef {
 	f := field()
@@ -88,6 +95,9 @@ func newCoef(c uint16) *gfCoef {
 	for v := 0; v < 256; v++ {
 		k.lo[v] = f.mul(c, uint16(v))
 		k.hi[v] = f.mul(c, uint16(v)<<8)
+	}
+	if gf16neon.Available {
+		k.neon = gf16neon.NewTables(&k.lo, &k.hi)
 	}
 	return k
 }
@@ -98,6 +108,14 @@ func (k *gfCoef) mulAdd(row, src []byte) {
 	if k.c == 0 {
 		return
 	}
+	if k.neon != nil && len(src) >= neonMinBytes {
+		n := gf16neon.MulAdd(row, src, k.neon)
+		row, src = row[n:], src[n:]
+	}
+	k.mulAddPortable(row, src)
+}
+
+func (k *gfCoef) mulAddPortable(row, src []byte) {
 	n := len(src) &^ 7
 	lo, hi := &k.lo, &k.hi
 	for i := 0; i < n; i += 8 {

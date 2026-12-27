@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 )
 
@@ -58,6 +59,59 @@ func TestGF16(t *testing.T) {
 		if !bytes.Equal(row, want) {
 			t.Fatalf("mulAdd by %#x", k)
 		}
+	}
+}
+
+// Every length, alignment and constant gives the same through the kernel this
+// CPU uses as through the portable one, and nothing past the end is touched.
+func TestGF16KernelsAgree(t *testing.T) {
+	x := uint64(0x6a09e667f3bcc909)
+	data := xorshiftBytes(&x, 1<<16)
+	check := func(k *gfCoef, n, rowAt, srcAt int) {
+		t.Helper()
+		src := data[srcAt : srcAt+n]
+		got := append([]byte(nil), data[1<<15+rowAt:1<<15+rowAt+n+40]...)
+		want := append([]byte(nil), got...)
+		k.mulAdd(got, src)
+		k.mulAddPortable(want, src)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("mulAdd of %d bytes by %#x, row at %d, source at %d", n, k.c, rowAt, srcAt)
+		}
+	}
+	k := newCoef(0x8d3f)
+	for n := 0; n <= 1200; n += 2 {
+		check(k, n, n%17, n%13)
+	}
+	for c := 1; c < 1<<16; c += 97 {
+		check(newCoef(uint16(c)), 4096+c%512&^1, c%16, c%31)
+	}
+	// Each bit of a word alone shows the whole of a constant's tables.
+	src := make([]byte, 512)
+	for i := range 256 {
+		binary.LittleEndian.PutUint16(src[2*i:], 1<<(i%16))
+	}
+	f := field()
+	for c := 1; c < 1<<16; c += 41 {
+		row := make([]byte, len(src))
+		newCoef(uint16(c)).mulAdd(row, src)
+		for i := range 256 {
+			if got, want := binary.LittleEndian.Uint16(row[2*i:]), f.mul(uint16(c), 1<<(i%16)); got != want {
+				t.Fatalf("%#x * %#x = %#x, want %#x", c, 1<<(i%16), got, want)
+			}
+		}
+	}
+}
+
+func BenchmarkGF16MulAdd(b *testing.B) {
+	x := uint64(0x510e527fade682d1)
+	src, row, k := xorshiftBytes(&x, 1<<20), make([]byte, 1<<20), newCoef(0x1234)
+	for name, mulAdd := range map[string]func(row, src []byte){"used": k.mulAdd, "portable": k.mulAddPortable} {
+		b.Run(name, func(b *testing.B) {
+			b.SetBytes(int64(len(src)))
+			for b.Loop() {
+				mulAdd(row, src)
+			}
+		})
 	}
 }
 

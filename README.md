@@ -32,6 +32,17 @@ go test -race github.com/javi11/sevenzip/... \
   -timeout 2m
 ```
 
+The ARM-only code (`internal/nativetls`, `internal/gf16neon`) is tested where it
+runs, or anywhere with a cross compiler and QEMU's user emulation:
+
+```sh
+CGO_ENABLED=1 GOARCH=arm GOARM=7 CC=arm-linux-gnueabihf-gcc \
+  go test -exec 'qemu-arm-static -cpu max -L /usr/arm-linux-gnueabihf' ./internal/nativetls
+```
+
+`-cpu max` has the ARMv8 cipher instructions and `-cpu cortex-a7` does not; both
+paths matter.
+
 The executable expects a JSON bootstrap record on stdin; it is not an
 interactive command-line downloader. The bootstrap supplies a control token,
 optional CA certificates, a memory target and an optional NZB cache directory.
@@ -71,6 +82,14 @@ Android runtime always uses the 32-bit time syscalls: Android 8.0-10 kills
 apps that call `futex_time64` even on kernels 5.1 and newer
 ([golang/go#83366](https://github.com/golang/go/issues/83366)). The installed
 toolchain is not modified and the 64-bit binaries are unchanged.
+
+Go has no assembly for TLS's record ciphers on 32-bit ARM, so the same copy gets
+one more file in `crypto/tls` ([scripts/_goroot](scripts/_goroot)), through which
+the `armeabi-v7a` binary uses BoringSSL's NEON and ARMv8 routines
+([internal/nativetls](internal/nativetls)). Handshakes and certificate checks
+stay Go's. The engine tests the routines as it starts and keeps Go's ciphers if
+the CPU has no NEON or an answer is wrong. Builds that don't go through this
+script, `-PbuildUsenetFromSource=true` included, always use Go's.
 
 Commit and push the source and regenerated manifest. The **Publish Usenet native
 assets** workflow on `main` rebuilds with the pinned toolchain, requires matching
